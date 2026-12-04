@@ -51,8 +51,35 @@ are hard links to them.
 in NVIDIA's release after 2026-07-20. The training image must be built from a
 framework version that has it.
 
+## Training model assets (`model_assets.py`)
+
+Training loads a DCP checkpoint, not the Hugging Face snapshot inference uses.
+`model_assets` builds one folder per checkpoint revision and uploads it to
+`checkpoints/cosmos3-transfer-auto-dcp/<revision>/` (the workload config's
+`checkpoint_key`):
+
+| Path | Used as | Source |
+|---|---|---|
+| `dcp/model/` | `checkpoint.load_path` | `convert_model_to_dcp` over the HF snapshot; regular weights only (`net.*`), no EMA |
+| `lidar_vae/diffusion_pytorch_model.safetensors` | `COSMOS_TRANSFER_AUTO_LIDAR_VAE` | the same HF snapshot |
+| `text_tokenizer/` | `auto_bundle --tokenizer` | the same HF snapshot |
+| `wan2.2_vae/Wan2.2_VAE.pth` | `COSMOS_TRANSFER_AUTO_VIDEO_VAE` | `Wan-AI/Wan2.2-TI2V-5B` |
+| `assets.json` | completion marker, uploaded last | where each part came from |
+
+Run it once per revision on a machine with about 40 GB of free RAM (CPU only):
+
+```bash
+python -m wfm_post_training_cosmos3.model_assets \
+  --hf-snapshot <hf cache>/models--nvidia--Cosmos3-Nano-Transfer-Auto/snapshots/<revision> \
+  --wan-vae <hf cache>/models--Wan-AI--Wan2.2-TI2V-5B/snapshots/<revision>/Wan2.2_VAE.pth \
+  --work-dir <local folder> --bucket sensor-sim-wfm
+```
+
+For revision `ac871d0981046cfd3e7bf99e57c449520b1f28c3` the conversion took 45 s
+and 36 GB of RAM; the folder is 32 GB (DCP 29 GB in bfloat16).
+
 ## Tests
 
 ```bash
-python -m pytest wfm_post_training_cosmos3/build_bundle_test.py
+python -m pytest wfm_post_training_cosmos3
 ```
