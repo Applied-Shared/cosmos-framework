@@ -12,8 +12,8 @@ authors = [
   {name = "NVIDIA Corporation"},
 ]
 description = "Cosmos-Framework: Cosmos3 World Foundation Model (WFM)"
-requires-python = ">=3.10"
-license = {text = "OpenMDW-1.1"}
+requires-python = ">=3.10,<3.14"
+license = {text = "OpenMDW-1.1 AND Apache-2.0"}
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: GPU :: NVIDIA CUDA",
@@ -24,20 +24,31 @@ classifiers = [
 ]
 dependencies = [
   "accelerate",
-  "av",
+  # Imported by inference with COSMOS_TRAINING=0: inference.py (qwen-vl-utils), the multiview
+  # camera geometry (pyarrow) and the pretrained-model downloader (boto3).
+  "boto3",
+  # PyAV 18 preserves causal Transfer decode parity and requires Python >=3.11.
+  # Python 3.10 remains available for other runtimes; causal Transfer rejects it.
+  # hr_lr_degradation/codec.py calls VideoFrame.reformat(threads=...), added in PyAV 17;
+  # PyAV 18 (Python >=3.11) matches the container images the shared code is developed on.
+  "av>=17,<18; python_version < '3.11'",
+  "av>=18,<19; python_version >= '3.11'",
   "cattrs",
   "diffusers>=0.39.0",
   "einops",
   "hydra-core",
   "imageio-ffmpeg",
   "imageio",
+  "iopath>=0.1.10",
   "loguru",
   "msgpack",
   "nvidia-cudnn-frontend",
   "nvidia-ml-py",
   "obstore",
   "omegaconf",
+  "pyarrow",
   "pydantic",
+  "qwen-vl-utils",
   "requests",
   "scipy",
   "termcolor",
@@ -48,6 +59,20 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+automl = ["nvidia-automl-core==0.1.0"]
+automl-prompts = ["nvidia-automl-core==0.1.0", "gepa==0.1.2"]
+quantization = ["datasets", "nvidia-modelopt==0.44.0"]
+reasoner-eval = [
+  "attrs",
+  "evaluate",
+  "matplotlib",
+  "peft",
+  "pillow>=12.2.0",
+  "qwen-vl-utils",
+  "rouge-score",
+  "seaborn",
+  "toml",
+]
 guardrail = [
   "better-profanity",
   "nltk",
@@ -69,7 +94,6 @@ train = [
   "aiohttp",
   "arrgh",
   "blobfile",
-  "boto3",
   "botocore",
   "datasets",
   "dists-pytorch",
@@ -82,14 +106,14 @@ train = [
   "fvcore",
   "glfw",
   "h5py",
-  "iopath>=0.1.10",
   "imagecodecs",
   "ipycanvas",
   "ipyevents",
-  "jupyter-compare-view",
   "jupyterlab",
   "kornia",
   "lerobot",
+  "librosa",
+  "liger-kernel>=0.8.3,<0.9",
   "lpips",
   "lz4",
   "matplotlib",
@@ -97,6 +121,7 @@ train = [
   "megatron-core",
   "more-itertools",
   "moviepy",
+  "mujoco==3.10.0", # Bimanual local ACT2 -> calibrated FK actions (no rendering).
   "multi-storage-client[boto3,google-cloud-storage,fsspec,observability-otel,vault]==0.44.0",
   "ninja",
   "nvidia-dali-cuda120",
@@ -121,7 +146,6 @@ train = [
   "python-memcached",
   "pytz",
   "pyyaml",
-  "qwen-vl-utils",
   "robotmq",
   "rsa",
   "s3fs",
@@ -146,6 +170,10 @@ train = [
 ]
 
 
+[project.scripts]
+cosmos-automl = "cosmos_framework.scripts.automl:main"
+cosmos-reasoner-evaluate = "cosmos_framework.evaluation.reasoner.evaluate:main"
+
 [dependency-groups]
 dev = [
   "hatch",
@@ -167,6 +195,8 @@ vllm = [
 ]
 # Match nvcr.io/nvidia/pytorch:25.11-py3: https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-26-01.html
 cu128 = [
+  # FA4 CuTeDSL kernels; the cu13 extra is only needed by CUDA 13 environments.
+  "flash-attn-4==4.0.0b24",
   "flash-attn-3-nv==1.0.3+cu128.torch210; platform_machine == 'x86_64'",
   "flash-attn==2.7.4.post1+cu128.torch210; platform_machine == 'x86_64'",
   "natten==0.21.6.dev6+cu128.torch210; platform_machine == 'x86_64'",
@@ -195,11 +225,14 @@ cu128 = [
 cu128-train = [
   {include-group = "cu128"},
   "torchao==0.16.0+cu128; platform_machine == 'x86_64'", # https://github.com/pytorch/ao/issues/2919
+  "torchao==0.16.0+cpu; platform_machine == 'aarch64'", # pure-Python wheel; enough for ModelOpt FP8 checkpoints
   "transformer-engine==2.12.0+cu128.torch210",
   "triton==3.6.0",
 ]
 # Match nvcr.io/nvidia/pytorch:25.11-py3: https://docs.nvidia.com/deeplearning/frameworks/pytorch-release-notes/rel-25-11.html
 cu130 = [
+  # Match the upstream FA4 installation on both x86_64 and aarch64.
+  "flash-attn-4[cu13]==4.0.0b24",
   "flash-attn-3-nv==1.0.3+cu130.torch210; platform_machine == 'x86_64'",
   "flash-attn==2.7.4.post1+cu130.torch210; platform_machine == 'x86_64'",
   # GB300/B300 (sm_103a): use the custom build that includes sm_103a kernels (both arches).
@@ -230,8 +263,52 @@ cu130 = [
 cu130-train = [
   {include-group = "cu130"},
   "torchao==0.16.0+cu130; platform_machine == 'x86_64'", # https://github.com/pytorch/ao/issues/2919
+  "torchao==0.16.0+cpu; platform_machine == 'aarch64'", # pure-Python wheel; enough for ModelOpt FP8 checkpoints
   "transformer-engine==2.12.0+cu130.torch210",
   "triton==3.6.0",
+]
+# torch 2.13 on CUDA 13.0. Same layout as cu130 but pinned to torch 2.13.
+cu130-torch213 = [
+  "flash-attn-4[cu13]==4.0.0b24",
+  #"flash-attn-3-nv==1.0.3+cu130.torch210; platform_machine == 'x86_64'", # TODO: torch213 build (cu130.torch210 wheels are cp313-only + torch210 ABI)
+  #"flash-attn==2.7.4.post1+cu130.torch210; platform_machine == 'x86_64'", # TODO: torch213 build (cu130.torch210 wheels are cp313-only + torch210 ABI)
+  # torch2.13 build (natten 0.21.6, sm 80/86/89/90/100/103/110/120/121) — matches this group's torch/ABI.
+  # Both arches now ship a torch213 wheel, so no platform split is needed.
+  "natten==0.21.6+cu130.torch213",
+  "torch==2.13.0+cu130",
+  "torchcodec==0.14.0+cu130", # https://github.com/meta-pytorch/torchcodec/releases
+  "torchvision==0.28.0+cu130", # TODO: release matching torch 2.13 — https://github.com/pytorch/vision/releases
+  # Dependencies determined from 'uv pip compile --group cu130-torch213' — these are the exact
+  # ==-pins that torch==2.13.0+cu130 (download.pytorch.org) declares. NOTE: this is the CUDA 13.0/13.1
+  # line the public wheel ships, NOT the CUDA 13.3 libs in nvcr.io/nvidia/pytorch:26.06.
+  # Issue: https://github.com/astral-sh/uv/issues/14237
+  "nvidia-cublas==13.1.1.3",
+  "nvidia-cuda-cupti==13.0.85",
+  "nvidia-cuda-nvrtc==13.0.88",
+  "nvidia-cuda-runtime==13.0.96",
+  # NOTE: torch 2.13.0+cu130 hard-pins this to ==9.20.0.48, so it cannot be raised from here (a
+  # different version needs a global override, not a group-scoped pin). CUDNN_MIN_BACKEND_VERSION in
+  # cosmos_framework/model/attention/cudnn/__init__.py is 92000 to match, so the cuDNN attention
+  # backend stays enabled on this pin instead of falling back to NATTEN.
+  "nvidia-cudnn-cu13==9.20.0.48",
+  "nvidia-cufft==12.0.0.61",
+  "nvidia-cufile==1.15.1.6",
+  "nvidia-curand==10.4.0.35",
+  "nvidia-cusolver==12.0.4.66",
+  "nvidia-cusparse==12.6.3.3",
+  "nvidia-cusparselt-cu13==0.8.1",
+  "nvidia-nccl-cu13==2.29.7",
+  "nvidia-npp==13.0.0.50",
+  "nvidia-nvjitlink==13.3.33",
+  "nvidia-nvshmem-cu13==3.4.5",
+  "nvidia-nvtx==13.0.85",
+]
+cu130-torch213-train = [
+  {include-group = "cu130-torch213"},
+  "torchao==0.17.0+cu130; platform_machine == 'x86_64'", # 0.18.0+cu130 not published; no aarch64 build; https://github.com/pytorch/ao/issues/2919
+  "torchao==0.17.0+cpu; platform_machine == 'aarch64'", # pure-Python wheel; enough for ModelOpt FP8 checkpoints
+  "transformer-engine==2.12.0+cu130.torch210", # TODO: torch213 build
+  "triton==3.7.1", # torch==2.13.0+cu130 pins triton==3.7.1
 ]
 # LIBERO simulator dependencies for the closed-loop eval client.
 # Mirrors packages/cosmos-policy
@@ -271,13 +348,35 @@ issues = "https://github.com/NVIDIA/cosmos-framework/issues"
 repository = "https://github.com/NVIDIA/cosmos-framework"
 
 [tool.uv]
-required-version = ">=0.11.3"
+# The lock is generated and checked with this exact resolver version in CI.
+# Keep the locked `uv` runtime dependency equal to it: the Posttrain guide
+# activates this project's venv, whose `uv` then runs that sync.
+required-version = "==0.11.29"
+constraint-dependencies = ["pydantic-extra-types==2.11.1", "uv==0.11.29"]
+# Install the optional AutoML engine from tao-automl/main (or an explicitly
+# selected development branch) after sync; see docs/automl.md. Keep ordinary
+# Framework setup independent of that source installation. The extras above
+# still enforce package compatibility. Use uv run --no-sync after installing
+# the core so exact sync does not remove the selected source build.
+exclude-dependencies = ["nvidia-automl-core"]
 conflicts = [
+  # Bimanual FK training and the LIBERO simulator require separate MuJoCo runtimes.
+  [{extra = "train"}, {group = "libero"}],
   [
     {group = "cu128"},
     {group = "cu128-train"},
     {group = "cu130"},
     {group = "cu130-train"},
+    {group = "cu130-torch213"},
+    {group = "cu130-torch213-train"},
+  ],
+  # vllm pins torch==2.10.0, which is satisfied by the cu128/cu130 torch 2.10.0
+  # local builds, so vllm may combine with those. It is incompatible only with
+  # the torch 2.13.0 groups; keep those mutually exclusive with vllm.
+  [
+    {group = "vllm"},
+    {group = "cu130-torch213"},
+    {group = "cu130-torch213-train"},
   ],
 ]
 override-dependencies = [
@@ -295,10 +394,20 @@ required-environments = [
   "sys_platform == 'linux' and platform_machine == 'aarch64'",
 ]
 
+# These CUDA groups use CPython 3.13-only wheels (NATTEN, FlashAttention,
+# and Transformer Engine). Restrict the groups rather than the base package.
+[tool.uv.dependency-groups]
+cu128 = {requires-python = "==3.13.*"}
+cu128-train = {requires-python = "==3.13.*"}
+cu130 = {requires-python = "==3.13.*"}
+cu130-train = {requires-python = "==3.13.*"}
+cu130-torch213 = {requires-python = "==3.13.*"}
+cu130-torch213-train = {requires-python = "==3.13.*"}
+
 [tool.uv.sources]
 flash-attn = { index = "cosmos"}
 flash-attn-3-nv = { index = "cosmos" }
-lerobot = { git = "https://github.com/mli0603/lerobot.git" }
+lerobot = { git = "https://github.com/huggingface/lerobot.git", rev = "1a4316c6845330bc552fb982dbc44bdb4f66f2f1" }
 megatron-core = { git = "https://github.com/NVIDIA/Megatron-LM.git", rev = "de56227" }
 natten = { index = "cosmos"}
 torch = { index = "pytorch"}

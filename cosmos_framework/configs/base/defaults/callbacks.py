@@ -5,34 +5,37 @@
 
 from hydra.core.config_store import ConfigStore
 
-from cosmos_framework.callbacks.manual_gc import ManualGarbageCollection
-from cosmos_framework.utils.lazy_config import PLACEHOLDER
-from cosmos_framework.utils.lazy_config import LazyCall as L
-from cosmos_framework.utils.callback import LowPrecisionCallback, WandBCallback
 from cosmos_framework.callbacks.compile_tokenizer import CompileTokenizer
-
-from cosmos_framework.callbacks.device_monitor import DeviceMonitor
 from cosmos_framework.callbacks.dit_image_sample import DiTImageSampleCallback
 from cosmos_framework.callbacks.every_n_draw_sample import EveryNDrawSample
 from cosmos_framework.callbacks.expert_heatmap import ExpertHeatmap
 from cosmos_framework.callbacks.grad_clip import GradClip
-from cosmos_framework.callbacks.heart_beat import HeartBeat
 from cosmos_framework.callbacks.iter_speed import IterSpeed
 from cosmos_framework.callbacks.load_pretrained import LoadPretrained
+from cosmos_framework.callbacks.manual_gc import ManualGarbageCollection
 from cosmos_framework.callbacks.mfu import MFUCallback
-from cosmos_framework.callbacks.moe_specialization_callback import MoESpecializationCallback
+from cosmos_framework.callbacks.moe_specialization_callback import (
+    MoERouterGeometryCallback,
+    MoESpecializationCallback,
+)
 from cosmos_framework.callbacks.moe_stability_callback import MoEStabilityCallback
 from cosmos_framework.callbacks.norm_monitor import NormMonitor
 from cosmos_framework.callbacks.ofu import OFUCallback
 from cosmos_framework.callbacks.param_count import ParamCount
+from cosmos_framework.callbacks.parameter_geometry_callback import ParameterGeometryCallback
 from cosmos_framework.callbacks.sampled_media_recorder import SampledMediaRecorder
 from cosmos_framework.callbacks.sequence_packing_padding import SequencePackingPadding
 from cosmos_framework.callbacks.sigma_loss_analysis import SigmaLossAnalysis
 from cosmos_framework.callbacks.skip_nan_step import SkipNaNStep
-from cosmos_framework.callbacks.termination_signal_checkpoint import TerminationSignalCheckpoint
 from cosmos_framework.callbacks.training_stats import TrainingStatsCallback
 from cosmos_framework.callbacks.wandb_log import WandbCallback as WandBCallbackMultiplier
 from cosmos_framework.callbacks.wandb_log_eval import WandbCallback as WandBCallbackEval
+from cosmos_framework.configs.base.defaults.job_monitor import JOB_MONITOR_CALLBACKS as JOB_MONITOR_CALLBACKS
+from cosmos_framework.utils.callback import LowPrecisionCallback, WandBCallback
+from cosmos_framework.utils.lazy_config import PLACEHOLDER
+from cosmos_framework.utils.lazy_config import LazyCall as L
+
+MOE_DIAGNOSTICS_EVERY_N = 250
 
 BASIC_CALLBACKS = dict(
     iter_speed=L(IterSpeed)(  # does not use model or optimizer
@@ -54,8 +57,10 @@ BASIC_CALLBACKS = dict(
     wandb_val=L(WandBCallbackEval)(
         save_s3="${upload_reproducible_setup}",
     ),
-    moe_stability=L(MoEStabilityCallback)(every_n=250),
-    moe_specialization=L(MoESpecializationCallback)(every_n=250),
+    moe_stability=L(MoEStabilityCallback)(every_n=MOE_DIAGNOSTICS_EVERY_N),
+    moe_specialization=L(MoESpecializationCallback)(every_n=MOE_DIAGNOSTICS_EVERY_N),
+    moe_router_geometry=L(MoERouterGeometryCallback)(every_n=MOE_DIAGNOSTICS_EVERY_N),
+    parameter_geometry=L(ParameterGeometryCallback)(every_n=MOE_DIAGNOSTICS_EVERY_N),
     expert_heatmap=L(ExpertHeatmap)(),
     load_pretrained=L(LoadPretrained)(),
     compile_tokenizer=L(CompileTokenizer)(enabled=False, compile_after_iterations=3),
@@ -74,11 +79,12 @@ BASIC_CALLBACKS = dict(
     sampled_media=L(SampledMediaRecorder)(
         enabled=False,
         output_uri=(
-            "${oc.env:IMAGINAIRE_OUTPUT_ROOT,/tmp/imaginaire4-output}/"
+            "${oc.env:IMAGINAIRE_OUTPUT_ROOT,/tmp/cosmos-framework-output}/"
             "${job.project}/${job.group}/${job.name}/sampled_media.lance"
         ),
         creds_path=None,
         flush_every_n_batches=100,
+        record_caption=False,
     ),
     mfu=L(MFUCallback)(every_n="${trainer.logging_iter}", grad_accum_iter="${trainer.grad_accum_iter}"),
     ofu=L(OFUCallback)(every_n="${trainer.logging_iter}"),
@@ -119,21 +125,6 @@ BASIC_LLM_CALLBACKS = dict(
 # DiT-safe subset for LLM-backed rectified-flow image training.
 BASIC_DIT_CALLBACKS = dict(BASIC_LLM_CALLBACKS)
 
-JOB_MONITOR_CALLBACKS = dict(
-    heart_beat=L(HeartBeat)(
-        every_n=200,
-        update_interval_in_minute=20,
-        save_s3="${upload_reproducible_setup}",
-    ),
-    device_monitor=L(DeviceMonitor)(
-        every_n=200,
-        save_s3="${upload_reproducible_setup}",
-        upload_every_n_mul=5,
-    ),
-    termination_signal_checkpoint=L(TerminationSignalCheckpoint)(
-        min_save_fraction=1 / 3,
-    ),
-)
 
 OPTIMIZATION_CALLBACKS = dict(
     skip_nan_step=L(SkipNaNStep)(max_consecutive_nan=100),
