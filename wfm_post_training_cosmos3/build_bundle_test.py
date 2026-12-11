@@ -4,6 +4,9 @@
 import json
 import os
 import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -13,6 +16,7 @@ from wfm_post_training_cosmos3.build_bundle import (
     BundleCheckError,
     FinetuningMappingEntry,
     VideoInfo,
+    _ClientPool,
     build_training_bundle,
     check_recipe_lidar_fps,
     finetuning_mapping_key,
@@ -20,6 +24,7 @@ from wfm_post_training_cosmos3.build_bundle import (
     load_finetuning_mapping,
 )
 from wfm_post_training_cosmos3.camera_names import CAMERA_KEYS, CAMERAS
+from wfm_post_training_cosmos3.oci_helpers import OCI_BOTO_CONFIG, make_plain_client
 
 BUCKET = "sensor-sim-wfm"
 RUN_ID = "run-1"
@@ -52,9 +57,13 @@ class FakeClient:
 class FakeAutoBundle:
     """Does what auto_bundle does to the file system, with hard links."""
 
-    def __init__(self, lidar_fps: float = 10.0) -> None:
+    def __init__(
+        self, lidar_fps: float = 10.0, transforms: dict | None = None, include_transforms: bool = True
+    ) -> None:
         self.calls = 0
         self.lidar_fps = lidar_fps
+        self.transforms = transforms
+        self.include_transforms = include_transforms
 
     def __call__(self, index: Path, tokenizer: Path, output: Path, cameras: list[str]) -> None:
         self.calls += 1
@@ -72,10 +81,14 @@ class FakeAutoBundle:
                 members[key] = {"path": str(target.relative_to(output)), "name": source.name}
             samples.append({"identity": record["id"], "stratum": record["stratum"], "assets": members})
         (output / "samples.json").write_text(json.dumps(samples))
-        transforms = {height: {"lidar_fps": self.lidar_fps} for height in ("480", "720")}
-        (output / "manifest.json").write_text(
-            json.dumps({"complete": True, "sample_count": len(records), "transforms": transforms})
-        )
+        manifest: dict = {"complete": True, "sample_count": len(records)}
+        if self.include_transforms:
+            manifest["transforms"] = (
+                self.transforms
+                if self.transforms is not None
+                else {height: {"lidar_fps": self.lidar_fps} for height in ("480", "720")}
+            )
+        (output / "manifest.json").write_text(json.dumps(manifest))
 
 
 def _wsm_manifest(bundle_id: str) -> dict:
@@ -351,3 +364,120 @@ def test_reuse_does_not_modify_linked_inputs(tmp_path: Path) -> None:
     assert _build(tmp_path, client).reused
     assert caption.stat().st_mtime_ns == before
     shutil.rmtree(result.bundle_dir)
+
+
+@pytest.mark.parametrize(
+    ("include_transforms", "transforms"),
+    [
+        (False, None),
+        (True, {}),
+        (True, {"480": {"lidar_fps": 10.0}}),
+        (True, {"480": {"lidar_fps": 10.0}, "720": "invalid"}),
+    ],
+)
+def test_bundle_manifest_missing_or_invalid_transforms_stops_the_build(
+    tmp_path: Path, include_transforms: bool, transforms: dict | None
+) -> None:
+    _expect_check(
+        "manifest_lidar_fps",
+        "",
+        tmp_path,
+        FakeClient(_bucket()),
+        auto_bundle=FakeAutoBundle(transforms=transforms, include_transforms=include_transforms),
+    )
+    assert not (tmp_path / "dataset" / "bundle" / "contract.json").exists()
+
+
+@pytest.mark.parametrize("payload", ["{truncated", "[]"])
+def test_corrupt_contract_triggers_rebuild(tmp_path: Path, payload: str) -> None:
+    client = FakeClient(_bucket())
+    result = _build(tmp_path, client)
+    (result.bundle_dir / "contract.json").write_text(payload, encoding="utf-8")
+    (tmp_path / "dataset" / "inputs" / "stale.txt").write_text("x", encoding="utf-8")
+
+    auto_bundle = FakeAutoBundle()
+    rebuilt = _build(tmp_path, client, auto_bundle)
+
+    assert not rebuilt.reused
+    assert auto_bundle.calls == 1
+    assert not (tmp_path / "dataset" / "inputs" / "stale.txt").exists()
+    assert json.loads((rebuilt.bundle_dir / "contract.json").read_text(encoding="utf-8")) == rebuilt.contract
+
+
+def test_make_plain_client_uses_dedicated_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    import boto3
+
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://oci.example")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-phoenix-1")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "access-key")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret-key")
+
+    sessions_created = 0
+    client_calls: list[tuple[tuple, dict]] = []
+
+    class FakeSession:
+        def __init__(self) -> None:
+            nonlocal sessions_created
+            sessions_created += 1
+
+        def client(self, *args, **kwargs):
+            client_calls.append((args, kwargs))
+            return object()
+
+    def fail_default_client(*args, **kwargs):
+        raise AssertionError("make_plain_client must not use the shared default boto3 session")
+
+    monkeypatch.setattr(boto3, "client", fail_default_client)
+    monkeypatch.setattr(boto3.session, "Session", FakeSession)
+
+    first = make_plain_client()
+    second = make_plain_client()
+
+    assert first is not second
+    assert sessions_created == 2
+    assert len(client_calls) == 2
+    assert client_calls[0] == (
+        ("s3",),
+        {
+            "endpoint_url": "https://oci.example",
+            "region_name": "us-phoenix-1",
+            "aws_access_key_id": "access-key",
+            "aws_secret_access_key": "secret-key",
+            "config": OCI_BOTO_CONFIG,
+        },
+    )
+
+
+def test_client_pool_serializes_factory_calls() -> None:
+    active = 0
+    max_active = 0
+    created = 0
+    counter_lock = threading.Lock()
+    barrier = threading.Barrier(4)
+
+    def factory():
+        nonlocal active, max_active, created
+        with counter_lock:
+            active += 1
+            max_active = max(max_active, active)
+            created += 1
+        time.sleep(0.02)
+        with counter_lock:
+            active -= 1
+        return object()
+
+    pool = _ClientPool(factory)
+
+    def worker(_index: int) -> tuple[object, object]:
+        barrier.wait()
+        first = pool.get()
+        second = pool.get()
+        return first, second
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        results = list(executor.map(worker, range(4)))
+
+    assert max_active == 1
+    assert created == 4
+    for first, second in results:
+        assert first is second
