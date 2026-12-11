@@ -34,7 +34,7 @@ def make_plain_client() -> "boto3.client":
     """Build a direct OCI S3 client from standard AWS env vars."""
     import boto3
 
-    return boto3.client(
+    return boto3.session.Session().client(
         "s3",
         endpoint_url=os.environ["AWS_ENDPOINT_URL_S3"],
         region_name=os.environ["AWS_DEFAULT_REGION"],

@@ -29,9 +29,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -450,9 +452,31 @@ def check_bundle_manifest(bundle_dir: Path, contract: dict[str, Any]) -> None:
             f"manifest complete={manifest.get('complete')} sample_count={manifest.get('sample_count')}; "
             f"want complete=true sample_count={contract['sample_count']}",
         )
-    for stratum, transforms in (manifest.get("transforms") or {}).items():
+    transforms_by_stratum = manifest.get("transforms")
+    if not isinstance(transforms_by_stratum, dict) or not transforms_by_stratum:
+        raise BundleCheckError(
+            "manifest_lidar_fps",
+            "",
+            f"bundle manifest has missing or empty transforms ({transforms_by_stratum!r}); "
+            f"contract lidar_fps is {contract['lidar_fps']}",
+        )
+    missing_strata = [stratum for stratum in STRATA if stratum not in transforms_by_stratum]
+    if missing_strata:
+        raise BundleCheckError(
+            "manifest_lidar_fps",
+            "",
+            f"bundle manifest transforms is missing strata {missing_strata}; "
+            f"want all of {list(STRATA)} with lidar_fps={contract['lidar_fps']}",
+        )
+    for stratum, transforms in transforms_by_stratum.items():
+        if not isinstance(transforms, dict):
+            raise BundleCheckError(
+                "manifest_lidar_fps",
+                "",
+                f"bundle manifest transforms[{stratum}] is {type(transforms).__name__}; expected dict",
+            )
         lidar_fps = transforms.get("lidar_fps")
-        if lidar_fps != contract["lidar_fps"]:
+        if isinstance(lidar_fps, bool) or lidar_fps != contract["lidar_fps"]:
             raise BundleCheckError(
                 "manifest_lidar_fps",
                 "",
@@ -475,7 +499,31 @@ def read_contract(bundle_dir: Path) -> dict[str, Any] | None:
     path = bundle_dir / CONTRACT_FILE
     if not path.is_file():
         return None
-    return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        logger.warning("Ignoring unreadable contract at %s: %s", path, exc)
+        return None
+    if not isinstance(data, dict):
+        logger.warning("Ignoring non-object contract at %s", path)
+        return None
+    return data
+
+
+def write_contract(bundle_dir: Path, contract: dict[str, Any]) -> None:
+    payload = json.dumps(contract, indent=2, sort_keys=True) + "\n"
+    target = bundle_dir / CONTRACT_FILE
+    fd, tmp_name = tempfile.mkstemp(dir=bundle_dir, prefix=f".{CONTRACT_FILE}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 # --- Build ---
@@ -487,11 +535,13 @@ class _ClientPool:
     def __init__(self, factory: Callable[[], Any]) -> None:
         self._factory = factory
         self._local = threading.local()
+        self._lock = threading.Lock()
 
     def get(self) -> Any:
         client = getattr(self._local, "client", None)
         if client is None:
-            client = self._factory()
+            with self._lock:
+                client = self._factory()
             self._local.client = client
         return client
 
@@ -605,6 +655,6 @@ def build_training_bundle(
 
     check_bundle_manifest(bundle_dir, contract)
     if not reused:
-        (bundle_dir / CONTRACT_FILE).write_text(json.dumps(contract, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        write_contract(bundle_dir, contract)
     upload_bundle_metadata(client, request, inputs_dir, bundle_dir)
     return BuildResult(bundle_dir=bundle_dir, contract=contract, reused=reused)
