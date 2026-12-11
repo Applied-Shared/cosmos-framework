@@ -416,7 +416,7 @@ def prepare_inputs(
     video_info: Callable[[Path], VideoInfo],
     *,
     write: bool,
-) -> None:
+) -> set[str]:
     """Check the downloaded files, then write the caption files and index.jsonl.
 
     With ``write=False`` (reusing a bundle) nothing is written: the files in
@@ -440,9 +440,10 @@ def prepare_inputs(
             path.write_text(text, encoding="ascii")
         elif not path.is_file() or path.read_text(encoding="ascii") != text:
             raise BundleCheckError("bundle_reuse", "", f"{path} differs from what this run would write")
+    return {row["stratum"] for row in rows}
 
 
-def check_bundle_manifest(bundle_dir: Path, contract: dict[str, Any]) -> None:
+def check_bundle_manifest(bundle_dir: Path, contract: dict[str, Any], expected_strata: set[str] | None = None) -> None:
     """Check the manifest.json that auto_bundle wrote."""
     manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
     if manifest.get("complete") is not True or manifest.get("sample_count") != contract["sample_count"]:
@@ -460,14 +461,15 @@ def check_bundle_manifest(bundle_dir: Path, contract: dict[str, Any]) -> None:
             f"bundle manifest has missing or empty transforms ({transforms_by_stratum!r}); "
             f"contract lidar_fps is {contract['lidar_fps']}",
         )
-    missing_strata = [stratum for stratum in STRATA if stratum not in transforms_by_stratum]
-    if missing_strata:
-        raise BundleCheckError(
-            "manifest_lidar_fps",
-            "",
-            f"bundle manifest transforms is missing strata {missing_strata}; "
-            f"want all of {list(STRATA)} with lidar_fps={contract['lidar_fps']}",
-        )
+    if expected_strata:
+        missing_strata = sorted(expected_strata - set(transforms_by_stratum))
+        if missing_strata:
+            raise BundleCheckError(
+                "manifest_lidar_fps",
+                "",
+                f"bundle manifest transforms is missing strata {missing_strata}; "
+                f"want {sorted(expected_strata)} with lidar_fps={contract['lidar_fps']}",
+            )
     for stratum, transforms in transforms_by_stratum.items():
         if not isinstance(transforms, dict):
             raise BundleCheckError(
@@ -639,7 +641,7 @@ def build_training_bundle(
     reused = read_contract(bundle_dir) == contract and (inputs_dir / INDEX_FILE).is_file()
     if reused:
         logger.info("Reusing the bundle at %s from an earlier attempt", bundle_dir)
-        prepare_inputs(inputs_dir, segments, contract, video_info, write=False)
+        strata = prepare_inputs(inputs_dir, segments, contract, video_info, write=False)
     else:
         _remove(inputs_dir)
         _remove(bundle_dir)
@@ -650,10 +652,10 @@ def build_training_bundle(
         ]
         logger.info("Downloading %d files into %s", len(jobs), inputs_dir)
         _download_all(clients, request.input_bucket, jobs, max_workers)
-        prepare_inputs(inputs_dir, segments, contract, video_info, write=True)
+        strata = prepare_inputs(inputs_dir, segments, contract, video_info, write=True)
         auto_bundle(inputs_dir / INDEX_FILE, request.tokenizer_dir, bundle_dir, list(CAMERA_KEYS))
 
-    check_bundle_manifest(bundle_dir, contract)
+    check_bundle_manifest(bundle_dir, contract, expected_strata=strata)
     if not reused:
         write_contract(bundle_dir, contract)
     upload_bundle_metadata(client, request, inputs_dir, bundle_dir)
