@@ -12,13 +12,27 @@ import io
 import pickle as pkl
 from typing import Dict, Optional
 
+import numpy as np
+import torch
 from PIL import Image, UnidentifiedImageError
+from torchcodec.decoders import AudioDecoder, VideoDecoder
 
 from cosmos_framework.data.imaginaire.webdataset.augmentors.augmentor import Augmentor
 from cosmos_framework.utils import log
-from cosmos_framework.data.generator.reasoner.video_decoder_qwen import _video_decoder_qwen_func
+from cosmos_framework.data.generator.reasoner.video_decoder_qwen import (
+    VideoDecodeTimeoutError,
+    VideoTemporalMode,
+    _video_decoder_qwen_func,
+)
 from cosmos_framework.data.generator.processors.qwen3vl_processor import Qwen3VLProcessor
+from cosmos_framework.utils.generator.source_video_timing import (
+    SOURCE_VIDEO_TIMING_KEY,
+    require_source_pts_processor,
+    validate_source_video_timing,
+    validate_video_timestamp_mode,
+)
 from cosmos_framework.utils.generator.video_preprocess import tensor_to_pil_images
+from cosmos_framework.utils.generator.video_source_metadata import VIDEO_METADATA_KEY
 from cosmos_framework.utils.generator.torchcodec_video import probe_video
 
 
@@ -30,9 +44,10 @@ class BytesToMedia(Augmentor):
         A dictionary mapping media names (str) to bytes objects.
 
     The output format is a dictionary mapping names to their respective decoded objects:
-    Input dict[str, bytes] -> Output dict[str, torch.Tensor | PIL.Image]
+    Input dict[str, bytes | decoded audio] -> Output dict[str, torch.Tensor | np.ndarray | PIL.Image]
 
-    Corrupted or non-decodable bytes are skipped with a warning.
+    Corrupted or non-decodable bytes are skipped with a warning. Encoded audio
+    is decoded to a mono 16 kHz waveform for the downstream audio processor.
     """
 
     def __init__(
@@ -40,16 +55,23 @@ class BytesToMedia(Augmentor):
         input_key: str = "media",
         output_key: str = "media",
         min_fps_thres: int = 4,
-        max_fps_thres: int = 60,
+        max_fps_thres: float = 60.0,
         target_fps: float = 4.0,
         min_video_token_length: int = 16,
         max_video_token_length: int = 8192,
+        max_video_frames: int | None = None,
         num_threads: int = 0,
         random_augmentation: bool = False,
         is_input_pickle_byptes: bool = True,
         use_start_frame_end_frame: bool = False,
         frame_count_random_range: Optional[list[int]] = None,
         processor: Qwen3VLProcessor = None,
+        extract_audio: bool = False,
+        audio_sample_rate: int = 16_000,
+        video_timestamp_mode: str = "qwen_index",
+        video_temporal_mode: VideoTemporalMode = "native",
+        decoding_timeout: int = 60,
+        raise_on_decode_timeout: bool = False,
     ) -> None:
         """
         Args:
@@ -65,22 +87,43 @@ class BytesToMedia(Augmentor):
             is_input_pickle_byptes (bool): Whether the input key is in the data_dict instead of pkl files. (For cosmos predict2 videos)
             use_start_frame_end_frame (bool): Whether to use start_frame and end_frame to decode the video. (For cosmos predict2 videos)
             frame_count_random_range (list[int], optional): Random frame count range. Defaults to None.
+            extract_audio (bool): Whether to decode the audio stream from video containers.
+            audio_sample_rate (int): Target sample rate for decoded mono audio.
+            decoding_timeout (int): Maximum wait for decoding one chunk of video frames, in seconds.
+            raise_on_decode_timeout (bool): Keep resource failures out of immutable packing catalogs.
         """
+        validate_video_timestamp_mode(video_timestamp_mode)
+        if decoding_timeout <= 0:
+            raise ValueError("decoding_timeout must be positive")
+        self.video_timestamp_mode: str = video_timestamp_mode
+        if video_timestamp_mode == "source_pts":
+            require_source_pts_processor(processor)
+            if extract_audio:
+                raise ValueError("source_pts does not support audio extraction")
         self.input_key = input_key
         self.output_key = output_key
+        if video_temporal_mode not in ("native", "framewise"):
+            raise ValueError(f"Unsupported video_temporal_mode: {video_temporal_mode!r}")
         self.video_decoder_params = {
             "min_fps_thres": min_fps_thres,
             "max_fps_thres": max_fps_thres,
             "target_fps": target_fps,
             "min_video_token_length": min_video_token_length,
-            "max_video_token_length": max_video_token_length,
+            "max_video_token_length": max_video_token_length,  # per sample; _get_decoder_params splits it across videos
+            "max_video_frames": max_video_frames,
             "num_threads": num_threads,
             "random_augmentation": random_augmentation,
             "frame_count_random_range": frame_count_random_range,
+            "video_temporal_mode": video_temporal_mode,
+            "decoding_timeout": decoding_timeout,
+            "raise_on_decode_timeout": raise_on_decode_timeout,
         }
         self.is_input_pickle_byptes = is_input_pickle_byptes
         self.use_start_frame_end_frame = use_start_frame_end_frame
         self.processor = processor
+        self.extract_audio = extract_audio
+        self.audio_sample_rate = audio_sample_rate
+        self.video_decoder_params["video_timestamp_mode"] = video_timestamp_mode
 
     def _is_video_key(self, name: str) -> bool:
         """Returns whether the media key will be decoded as video."""
@@ -95,6 +138,41 @@ class BytesToMedia(Augmentor):
             "control_input_edge",
         )
         return "video" in name_lower or ".mp4" in name_lower or name_lower in control_video_names
+
+    @staticmethod
+    def _is_audio_key(name: str) -> bool:
+        """Return whether a media key denotes an audio clip."""
+        name_lower = name.lower()
+        return "audio" in name_lower or "sound" in name_lower or name_lower.endswith((".wav", ".flac", ".mp3"))
+
+    def _bytes_to_audio_waveform(
+        self,
+        media_bytes: bytes,
+        identifier: str,
+        start_frame: int | None = None,
+        end_frame: int | None = None,
+    ) -> torch.Tensor | None:
+        """Decode standalone audio or a video audio stream to mono 16 kHz."""
+        try:
+            decoder = AudioDecoder(
+                media_bytes,
+                sample_rate=self.audio_sample_rate,
+                num_channels=1,
+            )
+            if start_frame is not None and end_frame is not None:
+                video_metadata = VideoDecoder(
+                    media_bytes, num_ffmpeg_threads=self.video_decoder_params["num_threads"]
+                ).metadata
+                samples = decoder.get_samples_played_in_range(
+                    start_seconds=start_frame / video_metadata.average_fps,
+                    stop_seconds=end_frame / video_metadata.average_fps,
+                )
+            else:
+                samples = decoder.get_all_samples()
+            return samples.data.squeeze(0).contiguous()
+        except Exception as e:
+            log.warning(f"Skipping audio for '{identifier}': Error decoding media bytes: {e}")
+            return None
 
     def _probe_video_duration_seconds(
         self,
@@ -188,11 +266,23 @@ class BytesToMedia(Augmentor):
                 ),
             )
             if result is None:
+                if self.video_timestamp_mode == "source_pts":
+                    raise ValueError("source_pts decoder returned no frames or timing record")
                 log.warning(f"Skipping item '{identifier}': Video decoder returned None.")
                 return None
-            result["videos"] = tensor_to_pil_images(result["videos"])  # 3,T,H,W -> list of PIL images
+            if self.video_timestamp_mode == "source_pts":
+                validate_source_video_timing(result.get(SOURCE_VIDEO_TIMING_KEY), result["videos"].shape[1])
+            result["videos"] = tensor_to_pil_images(
+                result["videos"], channels_first=True
+            )  # 3,T,H,W -> list of PIL images
             return result
+        except VideoDecodeTimeoutError:
+            # A timeout depends on worker load, not on the source row. Packed
+            # preprocessing must stop rather than seal a different sample set.
+            raise
         except Exception as e:
+            if self.video_timestamp_mode == "source_pts":
+                raise ValueError(f"source_pts failed to decode and align video {identifier!r}") from e
             log.warning(f"Skipping item '{identifier}': Error decoding video bytes: {e}")
             return None
 
@@ -255,6 +345,8 @@ class BytesToMedia(Augmentor):
         output_data = {}
 
         if isinstance(data, dict):
+            if self.video_timestamp_mode == "source_pts" and any(self._is_audio_key(name) for name in data):
+                raise ValueError("source_pts does not support audio media")
             video_count = sum(1 for name, item in data.items() if isinstance(item, bytes) and self._is_video_key(name))
             video_durations = self._get_video_durations(data, data_dict) if video_count > 1 else {}
             total_video_duration = sum(video_durations.values()) if video_durations else None
@@ -271,6 +363,13 @@ class BytesToMedia(Augmentor):
                             total_video_duration=total_video_duration,
                         )
                         if result:
+                            if self.extract_audio:
+                                audio = self._bytes_to_audio_waveform(
+                                    item,
+                                    identifier=f"{input_key}['{name}']",
+                                )
+                                if audio is not None:
+                                    result["audio"] = audio
                             output_data[name] = result
                     elif self._is_video_key(name) and self.use_start_frame_end_frame:
                         assert "start_frame" in data_dict.keys() and "end_frame" in data_dict.keys(), (
@@ -288,6 +387,17 @@ class BytesToMedia(Augmentor):
                             total_video_duration=total_video_duration,
                         )
                         if result:
+                            if self.extract_audio:
+                                audio = self._bytes_to_audio_waveform(
+                                    item,
+                                    identifier=f"{input_key}['{name}']",
+                                    start_frame=start_frame,
+                                    end_frame=end_frame,
+                                )
+                                if audio is not None:
+                                    result["audio"] = audio
+                                    if VIDEO_METADATA_KEY in result:
+                                        result["audio_start_seconds"] = start_frame / result[VIDEO_METADATA_KEY]["fps"]
                             output_data[name] = result
 
                     elif (
@@ -300,10 +410,20 @@ class BytesToMedia(Augmentor):
                         result = self._bytes_to_pil(item, identifier=f"{input_key}['{name}']")
                         if result:
                             output_data[name] = result
+                    elif self._is_audio_key(name):
+                        audio = self._bytes_to_audio_waveform(
+                            item,
+                            identifier=f"{input_key}['{name}']",
+                        )
+                        if audio is not None:
+                            output_data[name] = audio
                     else:
                         log.warning(
                             f"Skipping item with key '{name}' in '{input_key}': Key does not contain 'video', '.mp4', '.jpg', '.jpeg', '.png', or 'image'."
                         )
+                elif self._is_audio_key(name) and isinstance(item, np.ndarray | torch.Tensor):
+                    # Preserve already-decoded waveforms for custom/in-memory datasets.
+                    output_data[name] = item
                 else:
                     log.warning(f"Skipping item with key '{name}' in '{input_key}': Expected bytes, got {type(item)}.")
         else:

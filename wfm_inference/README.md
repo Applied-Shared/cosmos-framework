@@ -35,26 +35,26 @@ defaults point at `sensor-sim-wfm/robotics/episodes/example_episode`.
 
 Shared fields (top-level, same for every job in the batch):
 
-| Key | Description |
-|-----|-------------|
-| `hf_cache_bucket` / `hf_cache_prefix` | OCI prefix holding the pre-staged HuggingFace model cache |
-| `hf_cache_region` | Optional OCI region for `hf_cache_bucket`; swaps the boto3 endpoint when the cache lives outside `AWS_ENDPOINT_URL_S3` |
-| `hf_snapshots` | List of `{repo, revision}` naming every HF snapshot the framework loads. Must be present under `hf_cache_prefix`. |
-| `checkpoint_path` | HF alias passed to `--checkpoint-path` (default: `Cosmos3-Nano`). Resolved by the framework registry at `cosmos_framework/inference/args.py:1144`. |
-| `parallelism_preset` | `--parallelism-preset` value (default: `latency`) |
-| `seed` | `--seed` value (default: `2026`) |
-| `num_gpus` | GPUs to claim on the worker. `1` → plain `python`; `>1` → `torchrun --nproc-per-node=N` |
+| Key                                   | Description                                                                                                                                        |
+| ------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `hf_cache_bucket` / `hf_cache_prefix` | OCI prefix holding the pre-staged HuggingFace model cache                                                                                          |
+| `hf_cache_region`                     | Optional OCI region for `hf_cache_bucket`; swaps the boto3 endpoint when the cache lives outside `AWS_ENDPOINT_URL_S3`                             |
+| `hf_snapshots`                        | List of `{repo, revision}` naming every HF snapshot the framework loads. Must be present under `hf_cache_prefix`.                                  |
+| `checkpoint_path`                     | HF alias passed to `--checkpoint-path` (default: `Cosmos3-Nano`). Resolved by the framework registry at `cosmos_framework/inference/args.py:1144`. |
+| `parallelism_preset`                  | `--parallelism-preset` value (default: `latency`)                                                                                                  |
+| `seed`                                | `--seed` value (default: `2026`)                                                                                                                   |
+| `num_gpus`                            | GPUs to claim on the worker. `1` → plain `python`; `>1` → `torchrun --nproc-per-node=N`                                                            |
 
 Per-job fields (under `jobs` list, or at top level for a single job):
 
-| Key | Description |
-|-----|-------------|
-| `control_bucket` / `control_prefix` | OCI location of the control bundle (`spec.json`, control videos, `prompt.json`, `negative_prompt.json`) |
-| `control_region` | Optional OCI region for `control_bucket`; swaps the boto3 endpoint for input LIST/GET |
-| `output_bucket` / `output_prefix` | OCI destination for the generated MP4 |
-| `output_region` | Optional OCI region for `output_bucket`; swaps the boto3 endpoint for output PUT |
-| `spec_json` | Spec file path relative to the assets root (default: `spec.json`) |
-| `recipe_overrides` | Optional top-level dict merge applied to `spec_json` before inference. An inline `prompt` key replaces `prompt_path`. |
+| Key                                 | Description                                                                                                           |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `control_bucket` / `control_prefix` | OCI location of the control bundle (`spec.json`, control videos, `prompt.json`, `negative_prompt.json`)               |
+| `control_region`                    | Optional OCI region for `control_bucket`; swaps the boto3 endpoint for input LIST/GET                                 |
+| `output_bucket` / `output_prefix`   | OCI destination for the generated MP4                                                                                 |
+| `output_region`                     | Optional OCI region for `output_bucket`; swaps the boto3 endpoint for output PUT                                      |
+| `spec_json`                         | Spec file path relative to the assets root (default: `spec.json`)                                                     |
+| `recipe_overrides`                  | Optional top-level dict merge applied to `spec_json` before inference. An inline `prompt` key replaces `prompt_path`. |
 
 ### Single-job example (Cosmos3-Nano, edge control)
 
@@ -89,7 +89,7 @@ assets, runs inference, and uploads outputs before the next job starts.
 ### Spec.json shape
 
 Cosmos 3 spec files follow the transfer cookbook at
-[`cookbooks/cosmos3/generator/transfer/`](../cookbooks/cosmos3/generator/transfer)
+[`.agents/skills/cosmos3-inference-transfer/`](../.agents/skills/cosmos3-inference-transfer)
 in this repo. Minimal edge-control spec:
 
 ```json
