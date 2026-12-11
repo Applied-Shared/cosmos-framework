@@ -344,12 +344,14 @@ ignore = [
 packages = [
   "cosmos_framework",
   "wfm_inference",
+  "wfm_post_training_cosmos3",
 ]
 
 [tool.hatch.build.targets.wheel]
 packages = [
   "cosmos_framework",
   "wfm_inference",
+  "wfm_post_training_cosmos3",
 ]
 exclude = [
   "*_test.py",
