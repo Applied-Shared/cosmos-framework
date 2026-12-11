@@ -481,3 +481,10 @@ def test_client_pool_serializes_factory_calls() -> None:
     assert created == 4
     for first, second in results:
         assert first is second
+
+
+def test_bundle_manifest_allows_single_stratum_matching_samples(tmp_path: Path) -> None:
+    client = FakeClient(_bucket())
+    result = _build(tmp_path, client, auto_bundle=FakeAutoBundle(transforms={"720": {"lidar_fps": 10.0}}))
+    assert not result.reused
+    assert _build(tmp_path, client, auto_bundle=FakeAutoBundle(transforms={"720": {"lidar_fps": 10.0}})).reused
