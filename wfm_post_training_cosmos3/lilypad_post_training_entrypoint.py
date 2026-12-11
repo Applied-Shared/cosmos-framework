@@ -161,6 +161,13 @@ def build_train_cmd(config: dict[str, Any], assets: ModelAssets, strata: set[str
         cmd.append(f"optimizer.lr={config['learning_rate']}")
     if config.get("clip_norm") is not None:
         cmd.append(f"trainer.callbacks.grad_clip.clip_norm={config['clip_norm']}")
+    extra_overrides = config.get("extra_overrides")
+    if extra_overrides is not None:
+        if not isinstance(extra_overrides, list) or not all(
+            isinstance(item, str) and item.strip() for item in extra_overrides
+        ):
+            raise ValueError("extra_overrides must be a list of non-empty strings")
+        cmd.extend(item.strip() for item in extra_overrides)
     return cmd
 
 
@@ -373,8 +380,9 @@ def run(config: dict[str, Any]) -> None:
     Optional:
         num_gpus (8), context_parallel_size and fsdp_shard_size (default num_gpus),
         max_iter (10000), save_iter (500), grad_accum_iter, warmup_steps,
-        learning_rate, clip_norm (recipe values when unset), resume_from_oci
-        (false), dcp_async_save (false).
+        learning_rate, clip_norm (recipe values when unset), extra_overrides
+        (list of Hydra override strings), resume_from_oci (false),
+        dcp_async_save (false).
     """
     import ray
 

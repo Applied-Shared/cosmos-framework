@@ -79,6 +79,7 @@ framework version that has it.
 | `grad_accum_iter`, `warmup_steps`, `learning_rate`, `clip_norm` | `trainer.grad_accum_iter`, `scheduler.warm_up_steps=[N]`, `optimizer.lr`, `trainer.callbacks.grad_clip.clip_norm`; the recipe value when unset |
 | `resume_from_oci` | download the newest `checkpoints/iter_*` of this `output_prefix`; the trainer resumes its full state |
 | `dcp_async_save` | `checkpoint.dcp_async_mode_enabled` (default false) |
+| `extra_overrides` | optional list of raw Hydra override strings appended to `train_experiment` |
 | `sample_every_n` | not used; the recipe has no validation sampling |
 
 The bundle's resolution groups decide the data streams. Phase 4 mixes

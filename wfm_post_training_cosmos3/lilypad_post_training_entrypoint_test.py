@@ -85,6 +85,27 @@ def test_build_train_cmd_leaves_unset_hyperparameters_to_the_recipe(tmp_path):
     assert not any("dataloader_train" in o for o in opts)
 
 
+def test_build_train_cmd_appends_extra_overrides(tmp_path):
+    config = {
+        **CONFIG,
+        "extra_overrides": [
+            "model.config.activation_checkpointing.mode=full",
+            "model.config.parallelism.fsdp_cpu_offload=True",
+        ],
+    }
+    cmd = ep.build_train_cmd(config, ModelAssets(tmp_path), {"720"}, "online")
+    assert cmd[-2:] == [
+        "model.config.activation_checkpointing.mode=full",
+        "model.config.parallelism.fsdp_cpu_offload=True",
+    ]
+
+
+def test_build_train_cmd_rejects_invalid_extra_overrides(tmp_path):
+    for bad in ("model.config.activation_checkpointing.mode=full", [""], [123]):
+        with pytest.raises(ValueError, match="extra_overrides"):
+            ep.build_train_cmd({**CONFIG, "extra_overrides": bad}, ModelAssets(tmp_path), {"720"}, "online")
+
+
 def test_training_env(tmp_path):
     env = ep.training_env(ModelAssets(tmp_path), tmp_path / "bundle", "run-1")
     assert env["COSMOS_TRANSFER_AUTO_LOCAL_BUNDLE"] == str(tmp_path / "bundle")
