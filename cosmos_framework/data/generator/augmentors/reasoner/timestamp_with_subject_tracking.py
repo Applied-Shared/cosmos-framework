@@ -22,6 +22,8 @@ from cosmos_framework.data.generator.augmentors.reasoner.timestamp import (
     overlay_text,
     timestamp_convertor,
 )
+from cosmos_framework.utils.generator.source_video_timing import reject_source_pts_temporal_augmentation
+from cosmos_framework.utils.generator.video_source_metadata import VIDEO_METADATA_KEY
 
 
 # reorder dict entries
@@ -322,6 +324,7 @@ class TimeStampWithSubjectTracking(Augmentor):
         ] = "random",
         urls_needs_timestamp: list = ["tl_plm_sav_20250714"],
         processor=None,
+        stable_candidate_order: bool = False,
     ) -> None:
         """
         Args:
@@ -330,6 +333,7 @@ class TimeStampWithSubjectTracking(Augmentor):
         self.input_key = input_key
         self.output_format = output_format
         self.urls_needs_timestamp = urls_needs_timestamp
+        self.stable_candidate_order: bool = stable_candidate_order
         self.processor = processor
 
     def __call__(self, data_dict: Dict) -> Dict:
@@ -338,9 +342,17 @@ class TimeStampWithSubjectTracking(Augmentor):
             return data_dict
 
         media_data = data_dict[self.input_key]
+        reject_source_pts_temporal_augmentation(media_data)
         for k, v in media_data.items():
             if "video" in k:
-                video_frames_with_timestamp, timestamps = overlay_text(v["videos"], v["fps"], processor=self.processor)
+                video_frames_with_timestamp, timestamps = overlay_text(
+                    v["videos"],
+                    v["fps"],
+                    processor=self.processor,
+                    source_frames_indices=v.get("source_frames_indices"),
+                    source_fps=v.get("source_fps"),
+                    video_metadata=v.get(VIDEO_METADATA_KEY),
+                )
                 media_data[k]["videos"] = video_frames_with_timestamp
 
         if self.output_format == "random":
@@ -396,8 +408,10 @@ class TimeStampWithSubjectTracking(Augmentor):
         ]:
             assistant_message = random.sample(assistant_message, 1)
         elif output_format in ["dense_video_caption_json_one_subject", "dense_video_caption_plain_one_subject"]:
-            available_subject_ids = list(
-                set([assistant_message_i["subject_id"] for assistant_message_i in assistant_message])
+            candidates = [assistant_message_i["subject_id"] for assistant_message_i in assistant_message]
+            # Offline replay must not depend on a worker's Python hash seed.
+            available_subject_ids = (
+                list(dict.fromkeys(candidates)) if self.stable_candidate_order else list(set(candidates))
             )
             # sample one subject id
             subject_id = random.choice(available_subject_ids)

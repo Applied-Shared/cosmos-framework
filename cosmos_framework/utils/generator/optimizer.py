@@ -3,6 +3,8 @@
 
 import collections
 import copy
+import math
+import re
 from typing import Any, Iterator, NamedTuple
 
 import torch
@@ -12,7 +14,13 @@ from torch.distributed.checkpoint.state_dict import StateDictOptions, get_optimi
 from torch.distributed.checkpoint.stateful import Stateful
 from torch.optim.lr_scheduler import LambdaLR, LRScheduler
 
-from cosmos_framework.utils.functional.lr_scheduler import LambdaLinearScheduler, LambdaWarmUpCosineScheduler, WSDScheduler
+from cosmos_framework.utils.functional.lr_scheduler import (
+    ConstantScheduler,
+    LambdaLinearScheduler,
+    LambdaWarmUpCosineScheduler,
+    WSDScheduler,
+    WSFDScheduler,
+)
 from cosmos_framework.utils import log
 
 # Hybrid orthogonalizing optimizers (Muon / Dion2) that own their parameter
@@ -21,10 +29,26 @@ from cosmos_framework.utils import log
 # split) and need ``categorize_params`` called after construction.
 _AUX_ADAMW_OPTIMIZERS = ("muonwithauxadamw", "dion2withauxadamw")
 
+# Optimizers that can keep FP32 master copies of the parameters they update.
+# Whether they actually do is decided per build by ``_needs_master_weights``.
+# FusedAdam is the only one: the Muon/Dion2 pair requires FP32 params and updates them
+# in place, so a master there would duplicate the parameter bit-for-bit, and both reject
+# the kwarg rather than ignoring it.
+_MASTER_WEIGHT_OPTIMIZERS = ("fusedadam",)
+
+# Preserve each optimizer constructor's default when callers omit weight_decay.
+_DEFAULT_WEIGHT_DECAY_BY_OPTIMIZER = {
+    "adam": 0.0,
+    "adamw": 0.01,
+    "fusedadam": 0.0,
+    "muonwithauxadamw": 0.1,
+    "dion2withauxadamw": 0.1,
+}
+
 
 class ParamMetadata(NamedTuple):
     lr: float
-    enable_weight_decay: bool
+    weight_decay: float
 
 
 def _convert_omegaconf_to_python(obj: Any) -> Any:
@@ -36,6 +60,64 @@ def _convert_omegaconf_to_python(obj: Any) -> Any:
     if isinstance(obj, (ListConfig, DictConfig)):
         return OmegaConf.to_container(obj, resolve=True)
     return obj
+
+
+def _needs_master_weights(params: list[nn.Parameter] | list[dict[str, Any]]) -> bool:
+    """Whether an FP32 master copy of each parameter would buy any precision.
+
+    A master weight exists to give a low-precision parameter a higher-precision
+    accumulator. For a parameter that is already FP32 it is a bit-identical duplicate:
+    the same update, but 4 extra bytes per element and a copy every step. So masters are
+    only worth maintaining when some parameter is not already FP32, which is what setting
+    ``parallelism.fsdp_master_dtype`` equal to ``precision`` (no FSDP mixed precision)
+    produces. Under FSDP mixed precision the sharded param the optimizer steps IS the
+    FP32 master, and it is what the checkpoint stores.
+
+    Args:
+        params: Either a flat parameter list or PyTorch param-group dicts.
+    """
+    for entry in params:
+        group = entry["params"] if isinstance(entry, dict) else [entry]
+        if any(p.dtype != torch.float32 for p in group):
+            return True
+    return False
+
+
+def require_fp32_param_group(param_group: dict, optimizer_name: str, reason: str, master_weights: bool = False) -> None:
+    """Normalize ``param_group["params"]`` and reject it if any param isn't FP32.
+
+    No-op when ``master_weights`` is True: a master weight is a higher-precision
+    accumulator for a lower-precision parameter, so the parameter's own dtype is
+    then unconstrained (see :func:`_needs_master_weights`).
+
+    Otherwise mirrors ``torch.optim.Optimizer.add_param_group``'s own normalization
+    (a single Tensor or a generator becomes a list) and writes the normalized list
+    back onto ``param_group`` in place, so callers can validate *before* handing the
+    group to ``super().add_param_group()`` -- which appends to ``self.param_groups``
+    unconditionally, so validating after the call would leave a rejected group
+    registered if a caller caught the ``ValueError`` and kept stepping.
+
+    Args:
+        param_group: The group dict passed to ``add_param_group``; mutated in place.
+        optimizer_name: Name used in the error message (e.g. "Dion2WithAuxAdamW").
+        reason: Clause explaining why this optimizer needs FP32 params, appended
+            after ``"{optimizer_name} requires FP32 parameters -- "``.
+        master_weights: When True, skip validation entirely (see above).
+    """
+    if master_weights:
+        return
+    params = param_group["params"]
+    params = [params] if isinstance(params, torch.Tensor) else list(params)
+    dtypes = {p.dtype for p in params if p.dtype != torch.float32}
+    if dtypes:
+        raise ValueError(
+            f"{optimizer_name} requires FP32 parameters -- {reason} -- but got "
+            f"{sorted(str(dtype) for dtype in dtypes)}. Allocate the model in float32 and get "
+            "the low-precision forward/backward from FSDP2's MixedPrecisionPolicy("
+            "param_dtype=torch.bfloat16, reduce_dtype=torch.float32) rather than casting the "
+            "parameters."
+        )
+    param_group["params"] = params
 
 
 def _optimizer_cls(
@@ -52,12 +134,25 @@ def _optimizer_cls(
       flows through and selects the fused CUDA kernel.
     - ``"fusedadam"``: NVIDIA's :class:`cosmos_framework.utils.generator.fused_adam.FusedAdam`.
       It is fused by construction and rejects a ``fused`` kwarg, so any
-      ``fused`` entry is popped before instantiation.  We also force
-      ``capturable=True`` and ``master_weights=True`` because those are the
-      only settings exercised in our distributed training stack.
+      ``fused`` entry is popped before instantiation.  We force ``capturable=True``
+      because it is the only mode exercised in our distributed training stack, and
+      default ``master_weights`` to whether the params need one (see
+      :func:`_needs_master_weights`); an explicit value in ``optimizer_kwargs`` wins.
+    - ``"muonwithauxadamw"`` / ``"dion2withauxadamw"``: hybrid orthogonalizing
+      optimizers.  ``fused`` is popped and ``capturable`` forced on as above, but
+      ``master_weights`` is never passed: both require FP32 params, update them in
+      place, and reject the kwarg.
 
     Raises ``NotImplementedError`` for any other ``optimizer_type``.
     """
+    # Master weights are derived, not configured: they are dead weight when the
+    # optimizer already owns fp32 params. Computed here for the one branch below
+    # that supports them, where an explicit config value still wins.
+    master_weights = False
+    if optimizer_type.lower() in _MASTER_WEIGHT_OPTIMIZERS:
+        master_weights = _needs_master_weights(params)
+        log.info(f"{optimizer_type}: master_weights={master_weights} (derived from parameter dtypes)")
+
     if optimizer_type.lower() == "adam":
         optimizer = torch.optim.Adam(params, **optimizer_kwargs)
     elif optimizer_type.lower() == "adamw":
@@ -67,29 +162,37 @@ def _optimizer_cls(
 
         # FusedAdam is fused by construction and does not accept a ``fused`` kwarg.
         optimizer_kwargs.pop("fused", None)
-        # Force ``capturable`` / ``master_weights`` on -- the only configuration
-        # exercised in our distributed-training stack.  Overwrite in-place
-        # rather than passing as positional keywords, otherwise a caller that
-        # also sets either flag would trigger a duplicate-kwarg ``TypeError``.
+        # Force ``capturable`` on -- the only configuration exercised in our
+        # distributed-training stack.  Overwrite in-place rather than passing as a
+        # positional keyword, otherwise a caller that also sets the flag would trigger a
+        # duplicate-kwarg ``TypeError``.
         optimizer_kwargs["capturable"] = True
-        optimizer_kwargs["master_weights"] = True
+        # Master weights only when the params are not already FP32: under FSDP mixed
+        # precision the sharded param IS the FP32 master, so a second copy would be a
+        # bit-identical duplicate. ``setdefault`` leaves an explicit config value alone.
+        optimizer_kwargs.setdefault("master_weights", master_weights)
         optimizer = FusedAdam(params, **optimizer_kwargs)
     elif optimizer_type.lower() == "muonwithauxadamw":
         from cosmos_framework.utils.generator.muon_with_aux_adamw import MuonWithAuxAdamW
 
         # Muon's AdamW side is the TE-fused kernel; it is fused by construction and
-        # absorbs ``fused`` via **kwargs, but we pop it here to be explicit. We force
-        # capturable + master_weights to match FusedAdam's mixed-precision setup.
+        # absorbs ``fused`` via **kwargs, but we pop it here to be explicit.
         optimizer_kwargs.pop("fused", None)
         optimizer_kwargs["capturable"] = True
-        optimizer_kwargs["master_weights"] = True
+        # ``master_weights`` is deliberately not forced on here (unlike FusedAdam): Muon
+        # requires FP32 params and updates them in place, so a master weight would
+        # duplicate the param bit-for-bit. It rejects the kwarg rather than ignoring it, so
+        # a config that still sets it fails loudly instead of paying for a no-op copy.
         optimizer = MuonWithAuxAdamW(params, **optimizer_kwargs)
     elif optimizer_type.lower() == "dion2withauxadamw":
         from cosmos_framework.utils.generator.dion2_with_aux_adamw import Dion2WithAuxAdamW
 
         optimizer_kwargs.pop("fused", None)
         optimizer_kwargs["capturable"] = True
-        optimizer_kwargs["master_weights"] = True
+        # ``master_weights`` is deliberately not forced on here (unlike FusedAdam):
+        # Dion2 requires FP32 params and updates them in place, so a master weight would
+        # duplicate the param bit-for-bit. It rejects the kwarg rather than ignoring it, so
+        # a config that still sets it fails loudly instead of paying for a no-op copy.
         optimizer = Dion2WithAuxAdamW(params, **optimizer_kwargs)
     else:
         raise NotImplementedError(f"Optimizer {optimizer_type} not found.")
@@ -101,9 +204,12 @@ def _build_params_with_metadata(
     keys_to_select: list[str],
     lr_multipliers: dict[str, float],
     base_lr: float,
+    base_weight_decay: float,
     disable_weight_decay_for_1d_params: bool,
+    weight_decay_skip_patterns: tuple[str, ...] = (),
+    weight_decay_multipliers_for_1d_params: dict[str, float] | None = None,
 ) -> list[tuple[nn.Parameter, ParamMetadata]]:
-    """Filter trainable parameters and tag each with its effective LR and weight-decay flag.
+    """Filter trainable parameters and tag each with its effective LR and weight decay.
 
     Walks ``model.named_parameters()`` once and produces one
     ``(param, ParamMetadata)`` entry per parameter that survives the
@@ -123,14 +229,13 @@ def _build_params_with_metadata(
         parameter name (iteration order of the dict is significant); defaults
         to ``1.0`` if no pattern matches.
 
-    Weight-decay flag:
-        ``ParamMetadata.enable_weight_decay`` is ``False`` exactly when
-        ``disable_weight_decay_for_1d_params`` is True AND the parameter has
-        fewer than two dimensions (the standard heuristic for norm weights,
-        biases, and other 1-D tensors).  Otherwise it is ``True``.  The flag is
-        consumed downstream by :func:`_build_optimizer_internal`, which
-        materializes the ``weight_decay=0.0`` override on the corresponding
-        param group.
+    Effective weight decay:
+        Every parameter starts with ``base_weight_decay``. Regexes in
+        ``weight_decay_multipliers_for_1d_params`` apply only to parameters
+        with exactly one dimension and scale the base value. Every configured
+        multiplier pattern must apply to at least one selected parameter.
+        Explicit skip patterns and ``disable_weight_decay_for_1d_params`` set
+        the value to zero.
 
     Args:
         model: Module whose ``named_parameters()`` to scan.  Only parameters
@@ -142,8 +247,23 @@ def _build_params_with_metadata(
             First match wins per parameter.
         base_lr: Base learning rate; each parameter's effective LR is
             ``base_lr * matched_multiplier``.
+        base_weight_decay: Base optimizer weight decay; one-dimensional
+            multiplier rules scale this value.
         disable_weight_decay_for_1d_params: When ``True``, 1-D parameters are
-            tagged ``enable_weight_decay=False``.
+            tagged with ``weight_decay=0.0``. Mutually exclusive with
+            ``weight_decay_multipliers_for_1d_params``.
+        weight_decay_skip_patterns: Regex patterns matched (``re.search``) against
+            each parameter's dotted name. Any parameter whose name matches is tagged
+            with ``weight_decay=0.0``. This
+            is the general, name-based way to exclude specific weights from weight
+            decay -- e.g. ``r"\\.gate\\.weight$"`` for MoE router/gate weights. Empty
+            (default) skips nothing. Applied in addition to the shape-based
+            ``disable_weight_decay_for_1d_params`` rule.
+        weight_decay_multipliers_for_1d_params: Mapping from parameter-name
+            regex to a non-negative multiplier on ``base_weight_decay``. Rules
+            apply only to parameters with exactly one dimension. Matching
+            rules must be disjoint for every selected parameter, and every
+            pattern must apply to at least one selected parameter.
 
     Returns:
         List of ``(nn.Parameter, ParamMetadata)`` pairs covering every kept
@@ -154,6 +274,28 @@ def _build_params_with_metadata(
     # the total below -- ``named_parameters()`` is a generator.
     net_params = dict(model.net.named_parameters())
     param_dict = {pn: p for pn, p in net_params.items() if p.requires_grad}
+
+    weight_decay_multipliers_for_1d_params = weight_decay_multipliers_for_1d_params or {}
+    if disable_weight_decay_for_1d_params and weight_decay_multipliers_for_1d_params:
+        raise ValueError(
+            "`disable_weight_decay_for_1d_params=True` cannot be combined with "
+            "`weight_decay_multipliers_for_1d_params`; the former would force every 1-D weight decay to zero."
+        )
+    for pattern, multiplier in weight_decay_multipliers_for_1d_params.items():
+        if not math.isfinite(multiplier) or multiplier < 0:
+            raise ValueError(
+                f"Weight-decay multiplier for pattern {pattern!r} must be finite and non-negative, got {multiplier}."
+            )
+
+    # Precompile the weight-decay regexes once.
+    skip_res = [re.compile(pat) for pat in weight_decay_skip_patterns]
+    multiplier_res = [
+        (pattern, re.compile(pattern), multiplier)
+        for pattern, multiplier in weight_decay_multipliers_for_1d_params.items()
+    ]
+    matched_params_by_multiplier_pattern: dict[str, list[str]] = {
+        pattern: [] for pattern in weight_decay_multipliers_for_1d_params
+    }
 
     params_with_metadata: list[tuple[nn.Parameter, ParamMetadata]] = []
 
@@ -169,19 +311,54 @@ def _build_params_with_metadata(
                 matched_mult = mult
                 break
 
-        if disable_weight_decay_for_1d_params and p.dim() < 2:
-            enable_weight_decay = False
-        else:
-            enable_weight_decay = True
+        # Skip rules take priority. Layer-wise multipliers apply only to 1-D
+        # parameters, which hybrid Muon/Dion2 optimizers route through their
+        # auxiliary AdamW branch; matrix parameters retain the base weight decay.
+        effective_weight_decay = base_weight_decay
+        if any(r.search(pn) for r in skip_res):
+            effective_weight_decay = 0.0
+        elif disable_weight_decay_for_1d_params and p.dim() < 2:
+            effective_weight_decay = 0.0
+        elif p.dim() == 1:
+            matching_rules = [
+                (pattern, multiplier) for pattern, regex, multiplier in multiplier_res if regex.search(pn)
+            ]
+            if len(matching_rules) > 1:
+                matching_patterns = [pattern for pattern, _ in matching_rules]
+                raise ValueError(
+                    f"1-D parameter {pn!r} matches multiple weight-decay multiplier patterns: "
+                    f"{matching_patterns}. Make the patterns disjoint."
+                )
+            if matching_rules:
+                pattern, multiplier = matching_rules[0]
+                matched_params_by_multiplier_pattern[pattern].append(pn)
+                effective_weight_decay *= multiplier
 
         params_with_metadata.append(
             (
                 p,
                 ParamMetadata(
                     lr=base_lr * matched_mult,
-                    enable_weight_decay=enable_weight_decay,
+                    weight_decay=effective_weight_decay,
                 ),
             )
+        )
+
+    unmatched_multiplier_patterns = [
+        pattern for pattern, matched_params in matched_params_by_multiplier_pattern.items() if not matched_params
+    ]
+    if unmatched_multiplier_patterns:
+        raise ValueError(
+            "Weight-decay multiplier patterns did not apply to any selected 1-D parameter: "
+            f"{unmatched_multiplier_patterns}."
+        )
+    for pattern, multiplier in weight_decay_multipliers_for_1d_params.items():
+        matched_params = matched_params_by_multiplier_pattern[pattern]
+        log.info(
+            f"Applying weight-decay multiplier {multiplier}x "
+            f"(effective weight_decay={base_weight_decay * multiplier}) for pattern {pattern!r} "
+            f"to {len(matched_params)} selected 1-D parameters: {matched_params}",
+            rank0_only=True,
         )
 
     log.info(
@@ -201,11 +378,9 @@ def _build_optimizer_internal(
     """Bucket per-parameter metadata into PyTorch param groups and instantiate the optimizer.
 
     Parameters sharing the same ``ParamMetadata`` (i.e. identical effective LR
-    *and* identical weight-decay enablement) are collapsed into a single
-    ``torch.optim`` param group.  Each resulting group carries an explicit
-    ``"lr"``; groups whose metadata has ``enable_weight_decay=False`` also
-    receive an explicit ``"weight_decay": 0.0`` override that suppresses the
-    optimizer-wide ``weight_decay`` kwarg for those parameters only.
+    and effective weight decay) are collapsed into a single ``torch.optim``
+    param group. Each resulting group carries explicit ``"lr"`` and
+    ``"weight_decay"`` values.
 
     Args:
         params_with_metadata: Output of :func:`_build_params_with_metadata` —
@@ -227,13 +402,15 @@ def _build_optimizer_internal(
     param_groups: list[dict[str, Any]] = []
     for metadata, params in sorted(params_by_metadata.items()):
         log.info(
-            f"Param group (lr={metadata.lr}, WD={metadata.enable_weight_decay}): "
+            f"Param group (lr={metadata.lr}, weight_decay={metadata.weight_decay}): "
             f"{len(params):,} tensors, {sum(p.numel() for p in params):,} elements"
         )
 
-        param_group: dict[str, Any] = {"params": params, "lr": metadata.lr}
-        if not metadata.enable_weight_decay:
-            param_group["weight_decay"] = 0.0
+        param_group: dict[str, Any] = {
+            "params": params,
+            "lr": metadata.lr,
+            "weight_decay": metadata.weight_decay,
+        }
         param_groups.append(param_group)
 
     return _optimizer_cls(param_groups, optimizer_type, **optimizer_kwargs)
@@ -287,6 +464,15 @@ class OptimizersContainer(Stateful):
                   ``False``): When true, parameters with ``dim() < 2`` (norm
                   weights, biases, etc.) get ``weight_decay=0.0`` in their
                   param group regardless of the optimizer-wide ``weight_decay``.
+                - ``weight_decay_skip_patterns`` (optional, default ``[]``): List of
+                  regexes matched against parameter names; matching params get
+                  ``weight_decay=0.0`` in their param group (honored by AdamW and
+                  Muon/Dion2 alike). General, name-based way to exclude specific
+                  weights from weight decay -- e.g. ``r"\\.gate\\.weight$"`` for MoE
+                  router/gate weights. Independent of the router-to-AdamW routing.
+                - ``weight_decay_multipliers_for_1d_params`` (optional, default
+                  ``{}``): Regex-to-multiplier mapping applied to the base weight
+                  decay for matching 1-D parameters only.
         """
         self.model = model
         self.optimizers: list[torch.optim.Optimizer] = []
@@ -300,6 +486,17 @@ class OptimizersContainer(Stateful):
         keys_to_select = optimizer_kwargs.pop("keys_to_select", [])
         lr_multipliers: dict[str, float] = optimizer_kwargs.pop("lr_multipliers", {})
         disable_weight_decay_for_1d_params = optimizer_kwargs.pop("disable_weight_decay_for_1d_params", False)
+        weight_decay_multipliers_for_1d_params: dict[str, float] = optimizer_kwargs.pop(
+            "weight_decay_multipliers_for_1d_params", {}
+        )
+        # General, name-based weight-decay exclusion (regexes matched against param
+        # names). Factory-only, so a plain pop. Normalize to a tuple of str.
+        weight_decay_skip_patterns = tuple(optimizer_kwargs.pop("weight_decay_skip_patterns", None) or ())
+        # Orthogonalization-skip regexes (force matching 2D Linear weights to AdamW).
+        # POP (not read) so it never leaks into a plain Adam/AdamW/FusedAdam constructor
+        # (fixed signatures -> TypeError); re-inserted below only for the Muon/Dion2
+        # (aux) optimizers, which accept it as a named arg. Normalize to a tuple of str.
+        orthogonalize_skip_patterns = tuple(optimizer_kwargs.pop("orthogonalize_skip_patterns", None) or ())
 
         if not optimizer_kwargs.get("fused", False):
             raise ValueError("Optimizers with fused=False are not supported; pass fused=True in optimizer_kwargs.")
@@ -307,12 +504,26 @@ class OptimizersContainer(Stateful):
             raise ValueError("`lr` is required in optimizer_kwargs (used as the base for per-group LR multipliers).")
 
         base_lr = optimizer_kwargs["lr"]
+        if "weight_decay" in optimizer_kwargs:
+            base_weight_decay = optimizer_kwargs["weight_decay"]
+        else:
+            try:
+                base_weight_decay = _DEFAULT_WEIGHT_DECAY_BY_OPTIMIZER[optimizer_type.lower()]
+            except KeyError as error:
+                raise ValueError(
+                    f"No default weight_decay is registered for optimizer {optimizer_type!r}. "
+                    "Add its constructor default to _DEFAULT_WEIGHT_DECAY_BY_OPTIMIZER or configure "
+                    "weight_decay explicitly."
+                ) from error
         params_with_metadata = _build_params_with_metadata(
             model,
             keys_to_select=keys_to_select,
             lr_multipliers=lr_multipliers,
             base_lr=base_lr,
+            base_weight_decay=base_weight_decay,
             disable_weight_decay_for_1d_params=disable_weight_decay_for_1d_params,
+            weight_decay_skip_patterns=weight_decay_skip_patterns,
+            weight_decay_multipliers_for_1d_params=weight_decay_multipliers_for_1d_params,
         )
 
         if optimizer_type.lower() in _AUX_ADAMW_OPTIMIZERS:
@@ -326,9 +537,13 @@ class OptimizersContainer(Stateful):
             # ``lr_multipliers`` / ``disable_weight_decay_for_1d_params``), and
             # Muon/Dion2 read lr/weight_decay per group — degenerating to a single
             # global lr/wd when there is only one group (the reference behavior).
+            # Re-insert orthogonalize_skip_patterns here (popped above): only Muon/Dion2
+            # accept it, and it drives the AdamW-vs-orthogonalize categorization inside
+            # categorize_params.
             optimizer = _build_optimizer_internal(
                 params_with_metadata,
                 optimizer_type,
+                orthogonalize_skip_patterns=orthogonalize_skip_patterns,
                 **optimizer_kwargs,
             )
             # Categorize against the trainable network only, mirroring
@@ -359,6 +574,19 @@ class OptimizersContainer(Stateful):
                 )
                 self.optimizers.append(optimizer)
 
+        self._configured_weight_decay_by_param_id: dict[int, float] = {
+            id(param): float(param_group["weight_decay"])
+            for optimizer in self.optimizers
+            for param_group in optimizer.param_groups
+            for param in param_group["params"]
+        }
+        self._configured_eps_by_param_id: dict[int, float] = {
+            id(param): float(param_group["eps"])
+            for optimizer in self.optimizers
+            for param_group in optimizer.param_groups
+            if "eps" in param_group
+            for param in param_group["params"]
+        }
         log.info(f"Created {len(self.optimizers)} optimizers")
 
     def __iter__(self) -> Iterator[torch.optim.Optimizer]:
@@ -400,6 +628,30 @@ class OptimizersContainer(Stateful):
             optim_state_dict=state_dict,
             options=StateDictOptions(flatten_optimizer_state_dict=True),
         )
+        for optimizer in self.optimizers:
+            for param_group in optimizer.param_groups:
+                configured_values = {
+                    self._configured_weight_decay_by_param_id[id(param)] for param in param_group["params"]
+                }
+                if len(configured_values) != 1:
+                    raise ValueError(
+                        "Checkpoint loading merged parameters with different configured weight decays into "
+                        f"one optimizer group: {sorted(configured_values)}."
+                    )
+                param_group["weight_decay"] = configured_values.pop()
+
+                configured_eps_values = {
+                    self._configured_eps_by_param_id[id(param)]
+                    for param in param_group["params"]
+                    if id(param) in self._configured_eps_by_param_id
+                }
+                if len(configured_eps_values) > 1:
+                    raise ValueError(
+                        "Checkpoint loading merged parameters with different configured epsilons into "
+                        f"one optimizer group: {sorted(configured_eps_values)}."
+                    )
+                if configured_eps_values:
+                    param_group["eps"] = configured_eps_values.pop()
 
 
 def build_optimizer(
@@ -443,6 +695,10 @@ def build_optimizer(
               ``False``): If true, one-dimensional parameters such as norm
               weights and biases get ``weight_decay=0.0`` in their param group
               regardless of the optimizer-wide ``weight_decay``.
+            - ``weight_decay_multipliers_for_1d_params`` (optional, default
+              ``{}``): Regex-to-multiplier mapping applied only to 1-D
+              parameters. Matching parameters use
+              ``weight_decay * multiplier``.
 
     Returns:
         An :class:`OptimizersContainer` wrapping one ``torch.optim.Optimizer``
@@ -457,19 +713,21 @@ def build_optimizer(
 def _lr_scheduler_cls(
     lr_scheduler_type: str,
     **lr_scheduler_kwargs: Any,
-) -> LambdaLinearScheduler | LambdaWarmUpCosineScheduler | WSDScheduler:
+) -> LambdaLinearScheduler | LambdaWarmUpCosineScheduler | WSDScheduler | WSFDScheduler | ConstantScheduler:
     """Instantiate a lambda-style scheduler whose ``.schedule(step)`` returns an LR multiplier.
 
     Both returned classes expose a ``schedule(step) -> float`` callable that
     :class:`LRSchedulersContainer` wraps with ``torch.optim.lr_scheduler.LambdaLR``
     to drive each optimizer's param-group LRs.  ``lr_scheduler_type`` matching is
     case-insensitive; valid values are ``"lambdalinear"`` (linear decay),
-    ``"lambdacosine"`` (warmup + cosine decay), and ``"wsd"``
-    (warmup-stable-decay).  Any other value raises ``NotImplementedError``.
+    ``"lambdacosine"`` (warmup + cosine decay), ``"wsd"``
+    (warmup-stable-decay), ``"wsfd"`` (warmup-slow-decay-fast-decay), and
+    ``"constant"`` (fixed multiplier for the entire run).
+    Any other value raises ``NotImplementedError``.
     All remaining ``**lr_scheduler_kwargs`` are forwarded verbatim to the
     underlying scheduler constructor (e.g. ``warm_up_steps``, ``cycle_lengths``,
-    ``total_steps``, ``decay_steps``, ``f_start``, ``f_max``, ``f_min``,
-    ``verbosity_interval``).
+    ``total_steps``, ``decay_steps``, ``f_start``, ``f_max``,
+    ``f_cooldown_start``, ``f_min``, ``verbosity_interval``).
     """
     if lr_scheduler_type.lower() == "lambdalinear":
         lr_scheduler = LambdaLinearScheduler(**lr_scheduler_kwargs)
@@ -477,6 +735,10 @@ def _lr_scheduler_cls(
         lr_scheduler = LambdaWarmUpCosineScheduler(**lr_scheduler_kwargs)
     elif lr_scheduler_type.lower() == "wsd":
         lr_scheduler = WSDScheduler(**lr_scheduler_kwargs)
+    elif lr_scheduler_type.lower() == "wsfd":
+        lr_scheduler = WSFDScheduler(**lr_scheduler_kwargs)
+    elif lr_scheduler_type.lower() == "constant":
+        lr_scheduler = ConstantScheduler(**lr_scheduler_kwargs)
     else:
         raise NotImplementedError(f"LR Scheduler {lr_scheduler_type} not found.")
     return lr_scheduler
@@ -538,6 +800,7 @@ class LRSchedulersContainer(Stateful):
         lr_scheduler = _lr_scheduler_cls(lr_scheduler_type, **lr_scheduler_kwargs)
 
         self.schedulers = [LambdaLR(optimizer, lr_scheduler.schedule) for optimizer in optimizers]
+        self._configured_base_lrs = [list(scheduler.base_lrs) for scheduler in self.schedulers]
         log.info(f"Created {len(self.schedulers)} schedulers")
 
     def __iter__(self) -> Iterator[LRScheduler]:
@@ -574,25 +837,51 @@ class LRSchedulersContainer(Stateful):
                 raise ValueError(
                     f"LRSchedulersContainer.load_state_dict: checkpoint holds a single "
                     f"scheduler's state, but this container has {len(self.schedulers)}. "
-                    "Resume from a checkpoint saved with a matching number of schedulers, "
-                    "or add the scheduler to `checkpoint.keys_not_to_resume` to start "
-                    "scheduler state fresh."
+                    "For same-job resume, use a checkpoint saved with a matching number of schedulers. "
+                    "To start scheduler state fresh instead, create a new run with this checkpoint as "
+                    "`checkpoint.load_path` and add `scheduler` to `checkpoint.keys_not_to_resume`."
                 )
-            self.schedulers[0].load_state_dict(copy.deepcopy(state_dict))
+            self._load_scheduler_state(self.schedulers[0], state_dict, self._configured_base_lrs[0])
             return
 
         if len(per_scheduler_states) != len(self.schedulers):
             raise ValueError(
                 f"LRSchedulersContainer.load_state_dict: checkpoint has state for "
                 f"{len(per_scheduler_states)} schedulers, but this container has "
-                f"{len(self.schedulers)}. Resume from a checkpoint with a matching number "
-                "of schedulers, or add the scheduler to `checkpoint.keys_not_to_resume` to "
-                "start scheduler state fresh."
+                f"{len(self.schedulers)}. For same-job resume, use a checkpoint saved with a matching "
+                "number of schedulers. To start scheduler state fresh instead, create a new run with "
+                "this checkpoint as `checkpoint.load_path` and add `scheduler` to "
+                "`checkpoint.keys_not_to_resume`."
             )
-        for scheduler, sub_state in zip(self.schedulers, per_scheduler_states):
-            # Deepcopy so nested mutable values (lists) are not aliased across
-            # schedulers after ``LambdaLR.__dict__.update``.
-            scheduler.load_state_dict(copy.deepcopy(sub_state))
+        for scheduler, sub_state, configured_base_lrs in zip(
+            self.schedulers, per_scheduler_states, self._configured_base_lrs
+        ):
+            self._load_scheduler_state(scheduler, sub_state, configured_base_lrs)
+
+    def _load_scheduler_state(
+        self,
+        scheduler: LRScheduler,
+        state_dict: dict[str, Any],
+        configured_base_lrs: list[float],
+    ) -> None:
+        """Load scheduler progress while retaining current per-group LR configuration."""
+        current_group_count = len(scheduler.optimizer.param_groups)
+        if len(configured_base_lrs) != current_group_count:
+            raise ValueError(
+                f"Configured scheduler has {len(configured_base_lrs)} base LRs for "
+                f"{current_group_count} optimizer parameter groups."
+            )
+
+        migrated_state = copy.deepcopy(state_dict)
+        migrated_state["base_lrs"] = list(configured_base_lrs)
+        migrated_state["lr_lambdas"] = scheduler.state_dict()["lr_lambdas"]
+        last_epoch = int(migrated_state["last_epoch"])
+        migrated_state["_last_lr"] = [
+            base_lr * lr_lambda(last_epoch) for base_lr, lr_lambda in zip(configured_base_lrs, scheduler.lr_lambdas)
+        ]
+        scheduler.load_state_dict(migrated_state)
+        for param_group, lr in zip(scheduler.optimizer.param_groups, migrated_state["_last_lr"]):
+            param_group["lr"] = lr
 
     def get_last_lr(self) -> list[float | torch.Tensor]:
         # Concatenate the per-optimizer ``get_last_lr()`` lists.  Each
