@@ -122,3 +122,76 @@ def test_upload_export_dir_uploads_completion_marker_last(tmp_path: Path) -> Non
     assert count == 3
     uploaded_keys = [call.args[2] for call in client.upload_file.call_args_list]
     assert uploaded_keys[-1] == "exports/run1/iter_200/checkpoint.json"
+
+
+def test_upload_export_dir_deletes_stale_marker_before_uploading(tmp_path: Path) -> None:
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    (export_dir / "config.json").write_text("{}")
+    (export_dir / "model.safetensors").write_bytes(b"weights")
+    (export_dir / EXPORT_COMPLETION_MARKER).write_text("{}")
+
+    call_order: list[str] = []
+    client = MagicMock()
+    client.delete_object.side_effect = lambda **kwargs: call_order.append(f"delete:{kwargs['Key']}")
+    client.upload_file.side_effect = lambda local, bucket, key: call_order.append(f"upload:{key}")
+
+    upload_export_dir(client, export_dir, "sensor-sim-wfm", "exports/run1/iter_200/")
+
+    assert call_order[0] == "delete:exports/run1/iter_200/checkpoint.json"
+    assert call_order[-1] == "upload:exports/run1/iter_200/checkpoint.json"
+
+
+def test_build_render_config_env_sets_bundle_and_all_phase_checkpoints(tmp_path: Path) -> None:
+    from wfm_inference.export_transfer_auto_checkpoint import (
+        PHASE_CHECKPOINT_ENV_VARS,
+        StagedAssets,
+        build_render_config_env,
+    )
+
+    assets = StagedAssets(
+        video_vae_path=tmp_path / "wan2.2_vae" / "Wan2.2_VAE.pth",
+        lidar_vae_path=tmp_path / "lidar_vae" / "diffusion_pytorch_model.safetensors",
+        bundle_dir=tmp_path / "bundle",
+    )
+    checkpoint_dir = tmp_path / "dcp_iter"
+    env = build_render_config_env(tmp_path / "dryrun", assets, checkpoint_dir, base_env={})
+
+    assert env["COSMOS_TRANSFER_AUTO_LOCAL_BUNDLE"] == str(assets.bundle_dir)
+    assert env["COSMOS_TRANSFER_AUTO_VIDEO_VAE"] == str(assets.video_vae_path)
+    assert env["COSMOS_TRANSFER_AUTO_LIDAR_VAE"] == str(assets.lidar_vae_path)
+    for env_var in PHASE_CHECKPOINT_ENV_VARS:
+        assert env[env_var] == str(checkpoint_dir)
+
+
+def test_rebind_saved_config_rewrites_tokenizer_and_vae_paths(tmp_path: Path) -> None:
+    import yaml
+
+    from wfm_inference.export_transfer_auto_checkpoint import StagedAssets, rebind_saved_config
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "model": {
+                    "config": {
+                        "vlm_config": {"tokenizer": {"bundle_dir": "/old/worker/bundle"}},
+                        "tokenizer": {"vae_pth": "/old/worker/video.pth"},
+                        "lidar_tokenizer": {"vae_pth": "/old/worker/lidar.safetensors"},
+                    }
+                }
+            }
+        )
+    )
+    assets = StagedAssets(
+        video_vae_path=tmp_path / "wan2.2_vae" / "Wan2.2_VAE.pth",
+        lidar_vae_path=tmp_path / "lidar_vae" / "diffusion_pytorch_model.safetensors",
+        bundle_dir=tmp_path / "bundle",
+    )
+
+    rebind_saved_config(config_path, assets)
+    updated = yaml.safe_load(config_path.read_text())
+
+    assert updated["model"]["config"]["vlm_config"]["tokenizer"]["bundle_dir"] == str(assets.bundle_dir)
+    assert updated["model"]["config"]["tokenizer"]["vae_pth"] == str(assets.video_vae_path)
+    assert updated["model"]["config"]["lidar_tokenizer"]["vae_pth"] == str(assets.lidar_vae_path)

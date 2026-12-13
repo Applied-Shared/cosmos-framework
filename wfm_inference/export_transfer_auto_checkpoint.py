@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,7 @@ from typing import Any
 
 import boto3
 import botocore.config
+import yaml
 
 from wfm_inference.lilypad_entrypoint import _endpoint_for_region
 
@@ -32,6 +34,13 @@ EXPORT_COMPLETION_MARKER = "checkpoint.json"
 TRANSFER_AUTO_PER_VIEW_CAPTION_TASK = "av_joint_camera_lidar_transfer"
 DEFAULT_EXPERIMENT = "transfer_auto_phase4"
 TRAIN_CONFIG_MODULE = "cosmos_framework/configs/simulation/config.py"
+
+PHASE_CHECKPOINT_ENV_VARS = (
+    "COSMOS_TRANSFER_AUTO_NANO_DCP",
+    "COSMOS_TRANSFER_AUTO_PHASE1_CHECKPOINT",
+    "COSMOS_TRANSFER_AUTO_PHASE2_CHECKPOINT",
+    "COSMOS_TRANSFER_AUTO_PHASE3_CHECKPOINT",
+)
 
 _OCI_BOTO_CONFIG = botocore.config.Config(
     s3={"payload_signing_enabled": True},
@@ -59,6 +68,15 @@ class ExportConfig:
     verify: bool = False
     experiment: str = DEFAULT_EXPERIMENT
     num_gpus: int = 1
+
+
+@dataclass(frozen=True)
+class StagedAssets:
+    """Local paths to Transfer-Auto VAE and tokenizer assets downloaded from OCI."""
+
+    video_vae_path: Path
+    lidar_vae_path: Path
+    bundle_dir: Path
 
 
 def make_s3_client(region: str | None = None) -> Any:
@@ -176,10 +194,69 @@ def download_prefix(client: Any, bucket: str, prefix: str, dest_dir: Path) -> in
     return downloaded
 
 
+def stage_model_assets(client: Any, bucket: str, assets_key: str, dest_dir: Path) -> StagedAssets:
+    """Download Transfer-Auto VAEs and text tokenizer into ``dest_dir`` (skipping ``dcp/``)."""
+    assets_prefix = assets_key.rstrip("/")
+    bundle_dir = dest_dir / "bundle"
+    tokenizer_dir = bundle_dir / "resources" / "tokenizer"
+
+    lidar_count = download_prefix(client, bucket, f"{assets_prefix}/lidar_vae", dest_dir / "lidar_vae")
+    video_count = download_prefix(client, bucket, f"{assets_prefix}/wan2.2_vae", dest_dir / "wan2.2_vae")
+    tokenizer_count = download_prefix(client, bucket, f"{assets_prefix}/text_tokenizer", tokenizer_dir)
+
+    if lidar_count == 0:
+        raise FileNotFoundError(f"No lidar_vae files under s3://{bucket}/{assets_prefix}/lidar_vae/")
+    if video_count == 0:
+        raise FileNotFoundError(f"No wan2.2_vae files under s3://{bucket}/{assets_prefix}/wan2.2_vae/")
+    if tokenizer_count == 0:
+        raise FileNotFoundError(f"No text_tokenizer files under s3://{bucket}/{assets_prefix}/text_tokenizer/")
+
+    return StagedAssets(
+        video_vae_path=dest_dir / "wan2.2_vae" / "Wan2.2_VAE.pth",
+        lidar_vae_path=dest_dir / "lidar_vae" / "diffusion_pytorch_model.safetensors",
+        bundle_dir=bundle_dir,
+    )
+
+
+def rebind_saved_config(config_path: Path, assets: StagedAssets) -> Path:
+    """Rewrite worker-local VAE and bundle tokenizer paths in a saved ``config.yaml``."""
+    data = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected mapping in saved config {config_path}")
+
+    model_cfg = (data.get("model") or {}).get("config") or {}
+    vlm_cfg = model_cfg.get("vlm_config") or {}
+    tokenizer = vlm_cfg.get("tokenizer")
+    if isinstance(tokenizer, dict):
+        if "bundle_dir" in tokenizer:
+            tokenizer["bundle_dir"] = str(assets.bundle_dir)
+        elif "pretrained_model_name" in tokenizer:
+            tokenizer["pretrained_model_name"] = str(assets.bundle_dir / "resources" / "tokenizer")
+
+    video_tokenizer = model_cfg.get("tokenizer")
+    if isinstance(video_tokenizer, dict) and "vae_pth" in video_tokenizer:
+        video_tokenizer["vae_pth"] = str(assets.video_vae_path)
+
+    lidar_tokenizer = model_cfg.get("lidar_tokenizer")
+    if isinstance(lidar_tokenizer, dict):
+        for field in ("vae_pth", "checkpoint_path", "pretrained_model_name"):
+            if field in lidar_tokenizer:
+                lidar_tokenizer[field] = str(assets.lidar_vae_path)
+
+    config_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return config_path
+
+
 def upload_export_dir(client: Any, output_dir: Path, bucket: str, output_prefix: str) -> int:
-    """Upload a validated export directory to OCI with ``checkpoint.json`` last."""
+    """Upload a validated export directory to OCI with ``checkpoint.json`` last.
+
+    Removes any pre-existing remote ``checkpoint.json`` first so a re-export
+    cannot leave a stale completion marker visible while files are replaced.
+    """
     files = validate_export_dir(output_dir)
     prefix = output_prefix.rstrip("/")
+    marker_key = f"{prefix}/{EXPORT_COMPLETION_MARKER}"
+    client.delete_object(Bucket=bucket, Key=marker_key)
     for local_path in files:
         relative = local_path.relative_to(output_dir).as_posix()
         key = f"{prefix}/{relative}"
@@ -188,11 +265,33 @@ def upload_export_dir(client: Any, output_dir: Path, bucket: str, output_prefix:
     return len(files)
 
 
+def build_render_config_env(
+    dryrun_root: Path,
+    assets: StagedAssets,
+    checkpoint_dir: Path,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build environment variables required by ``train_experiment --dryrun`` for all phases."""
+    env = dict(os.environ if base_env is None else base_env)
+    env.update(
+        {
+            "COSMOS_TRAINING": "1",
+            "COSMOS_INTERNAL": "0",
+            "IMAGINAIRE_OUTPUT_ROOT": str(dryrun_root),
+            "COSMOS_TRANSFER_AUTO_VIDEO_VAE": str(assets.video_vae_path),
+            "COSMOS_TRANSFER_AUTO_LIDAR_VAE": str(assets.lidar_vae_path),
+            "COSMOS_TRANSFER_AUTO_LOCAL_BUNDLE": str(assets.bundle_dir),
+        }
+    )
+    for env_var in PHASE_CHECKPOINT_ENV_VARS:
+        env[env_var] = str(checkpoint_dir)
+    return env
+
+
 def render_transfer_auto_config(
     output_config_path: Path,
     *,
-    video_vae_path: Path,
-    lidar_vae_path: Path,
+    assets: StagedAssets,
     checkpoint_dir: Path,
     experiment: str = DEFAULT_EXPERIMENT,
 ) -> Path:
@@ -201,19 +300,8 @@ def render_transfer_auto_config(
     Used when a training run uploaded ``checkpoints/iter_*`` to OCI without
     uploading the resolved ``config.yaml``.
     """
-    import shutil
-
     dryrun_root = output_config_path.parent / "dryrun_out"
-    env = {
-        **os.environ,
-        "COSMOS_TRAINING": "1",
-        "COSMOS_INTERNAL": "0",
-        "IMAGINAIRE_OUTPUT_ROOT": str(dryrun_root),
-        "COSMOS_TRANSFER_AUTO_VIDEO_VAE": str(video_vae_path),
-        "COSMOS_TRANSFER_AUTO_LIDAR_VAE": str(lidar_vae_path),
-        "COSMOS_TRANSFER_AUTO_LOCAL_BUNDLE": str(output_config_path.parent / "unused_bundle"),
-        "COSMOS_TRANSFER_AUTO_PHASE3_CHECKPOINT": str(checkpoint_dir),
-    }
+    env = build_render_config_env(dryrun_root, assets, checkpoint_dir)
     cmd = [
         sys.executable,
         "-m",
@@ -241,24 +329,22 @@ def export_checkpoint(cfg: ExportConfig, *, work_dir: Path | None = None) -> Non
         work = Path(tmpdir)
         local_iter_dir = download_dcp_model(dcp_client, cfg.dcp_bucket, cfg.dcp_prefix, work / "dcp_iter")
 
+        if not cfg.assets_bucket or not cfg.assets_key:
+            raise ValueError(
+                "assets_bucket and assets_key are required to stage the local text tokenizer "
+                "and video/LiDAR VAEs needed by export_model."
+            )
+        assets = stage_model_assets(dcp_client, cfg.assets_bucket, cfg.assets_key, work / "model_assets")
+
         if cfg.config_key:
             config_bucket = cfg.config_bucket or cfg.dcp_bucket
             config_file = work / "config.yaml"
             dcp_client.download_file(config_bucket, cfg.config_key, str(config_file))
+            rebind_saved_config(config_file, assets)
         else:
-            if not cfg.assets_bucket or not cfg.assets_key:
-                raise ValueError(
-                    "Either config_key or both assets_bucket and assets_key must be set "
-                    "to resolve the Transfer-Auto training config for export."
-                )
-            assets_dir = work / "model_assets"
-            assets_prefix = cfg.assets_key.rstrip("/")
-            download_prefix(dcp_client, cfg.assets_bucket, f"{assets_prefix}/lidar_vae", assets_dir / "lidar_vae")
-            download_prefix(dcp_client, cfg.assets_bucket, f"{assets_prefix}/wan2.2_vae", assets_dir / "wan2.2_vae")
             config_file = render_transfer_auto_config(
                 work / "config.yaml",
-                video_vae_path=assets_dir / "wan2.2_vae" / "Wan2.2_VAE.pth",
-                lidar_vae_path=assets_dir / "lidar_vae" / "diffusion_pytorch_model.safetensors",
+                assets=assets,
                 checkpoint_dir=local_iter_dir,
                 experiment=cfg.experiment,
             )
@@ -318,8 +404,8 @@ def _parse_args(argv: list[str] | None = None) -> ExportConfig:
     parser.add_argument("--output-prefix", required=True)
     parser.add_argument("--config-bucket")
     parser.add_argument("--config-key")
-    parser.add_argument("--assets-bucket")
-    parser.add_argument("--assets-key")
+    parser.add_argument("--assets-bucket", required=True)
+    parser.add_argument("--assets-key", required=True)
     parser.add_argument("--dcp-region")
     parser.add_argument("--output-region")
     parser.add_argument("--no-ema-weights", action="store_true")
