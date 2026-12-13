@@ -193,6 +193,7 @@ def render_transfer_auto_config(
     *,
     video_vae_path: Path,
     lidar_vae_path: Path,
+    checkpoint_dir: Path,
     experiment: str = DEFAULT_EXPERIMENT,
 ) -> Path:
     """Serialize the resolved Transfer-Auto training config to YAML for ``export_model``.
@@ -200,25 +201,34 @@ def render_transfer_auto_config(
     Used when a training run uploaded ``checkpoints/iter_*`` to OCI without
     uploading the resolved ``config.yaml``.
     """
+    import shutil
+
+    dryrun_root = output_config_path.parent / "dryrun_out"
     env = {
         **os.environ,
         "COSMOS_TRAINING": "1",
         "COSMOS_INTERNAL": "0",
+        "IMAGINAIRE_OUTPUT_ROOT": str(dryrun_root),
         "COSMOS_TRANSFER_AUTO_VIDEO_VAE": str(video_vae_path),
         "COSMOS_TRANSFER_AUTO_LIDAR_VAE": str(lidar_vae_path),
+        "COSMOS_TRANSFER_AUTO_LOCAL_BUNDLE": str(output_config_path.parent / "unused_bundle"),
+        "COSMOS_TRANSFER_AUTO_PHASE3_CHECKPOINT": str(checkpoint_dir),
     }
-    script = (
-        "import importlib.util, sys; "
-        "from imaginaire.config import pretty_print_overrides; "
-        "from imaginaire.lazy_config import LazyConfig; "
-        f"cfg = LazyConfig.load('{TRAIN_CONFIG_MODULE}'); "
-        "from cosmos_framework.configs.simulation.experiment.auto import transfer_auto; "
-        f"exp = getattr(transfer_auto, '{experiment}'); "
-        "from imaginaire.utils.config_helper import override; "
-        "resolved = override(cfg, [f'experiment={experiment}']); "
-        f"LazyConfig.save(resolved, '{output_config_path}')"
-    )
-    subprocess.run([sys.executable, "-c", script], check=True, env=env)
+    cmd = [
+        sys.executable,
+        "-m",
+        "cosmos_framework.scripts.train_experiment",
+        f"--config={TRAIN_CONFIG_MODULE}",
+        "--dryrun",
+        "--",
+        f"experiment={experiment}",
+        "job.name=export_config",
+    ]
+    subprocess.run(cmd, check=True, env=env)
+    rendered = dryrun_root / "cosmos3" / "transfer_auto" / "export_config" / "config.yaml"
+    if not rendered.is_file():
+        raise FileNotFoundError(f"train_experiment --dryrun did not produce {rendered}")
+    shutil.copy2(rendered, output_config_path)
     return output_config_path
 
 
@@ -242,11 +252,14 @@ def export_checkpoint(cfg: ExportConfig, *, work_dir: Path | None = None) -> Non
                     "to resolve the Transfer-Auto training config for export."
                 )
             assets_dir = work / "model_assets"
-            download_prefix(dcp_client, cfg.assets_bucket, cfg.assets_key, assets_dir)
+            assets_prefix = cfg.assets_key.rstrip("/")
+            download_prefix(dcp_client, cfg.assets_bucket, f"{assets_prefix}/lidar_vae", assets_dir / "lidar_vae")
+            download_prefix(dcp_client, cfg.assets_bucket, f"{assets_prefix}/wan2.2_vae", assets_dir / "wan2.2_vae")
             config_file = render_transfer_auto_config(
                 work / "config.yaml",
-                video_vae_path=assets_dir / "video_vae.pt",
-                lidar_vae_path=assets_dir / "lidar_vae.safetensors",
+                video_vae_path=assets_dir / "wan2.2_vae" / "Wan2.2_VAE.pth",
+                lidar_vae_path=assets_dir / "lidar_vae" / "diffusion_pytorch_model.safetensors",
+                checkpoint_dir=local_iter_dir,
                 experiment=cfg.experiment,
             )
 
