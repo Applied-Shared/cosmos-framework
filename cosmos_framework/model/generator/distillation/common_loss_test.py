@@ -6,7 +6,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from cosmos_framework.model.generator.distillation import common_loss as common_loss_module
+import cosmos_framework.model.generator.distillation.common_loss as common_loss_module
 from cosmos_framework.model.generator.distillation.common_loss import (
     variational_score_distillation_loss,
     variational_score_distillation_loss_from_gradient,
@@ -124,41 +124,41 @@ def test_vsd_sum_reduction_avoids_active_element_averaging() -> None:
 
 
 @pytest.mark.L0
-def test_vsd_sum_rcm_reduction_matches_rcm_no_half_factor() -> None:
-    """sum_rcm should use RCM's no-half-factor pseudo-target reduction."""
+def test_vsd_per_instance_sum_reduction_uses_no_half_factor() -> None:
+    """per_instance_sum should use no-half-factor pseudo-target reduction."""
     raw_grad = [torch.full((1, 1, 1, 2), 2.0)]  # [C,T,H,W]
     weight_reference = [torch.zeros(1, 1, 1, 2)]  # [C,T,H,W]
 
-    gen_sum_rcm = [torch.ones(1, 1, 1, 2, requires_grad=True)]  # [C,T,H,W]
-    loss_sum_rcm = variational_score_distillation_loss_from_gradient(
-        gen_sum_rcm, raw_grad, weight_reference, reduction="sum_rcm"
+    gen_per_instance_sum = [torch.ones(1, 1, 1, 2, requires_grad=True)]  # [C,T,H,W]
+    loss_per_instance_sum = variational_score_distillation_loss_from_gradient(
+        gen_per_instance_sum, raw_grad, weight_reference, reduction="per_instance_sum"
     )
-    loss_sum_rcm.backward()
+    loss_per_instance_sum.backward()
 
-    expected_rcm_grad = torch.full((1, 1, 1, 2), 4.0)  # [C,T,H,W]
-    assert torch.allclose(gen_sum_rcm[0].grad, expected_rcm_grad)
+    expected_grad = torch.full((1, 1, 1, 2), 4.0)  # [C,T,H,W]
+    assert torch.allclose(gen_per_instance_sum[0].grad, expected_grad)
 
 
 @pytest.mark.L0
 @pytest.mark.parametrize("use_loss_mask", [False, True])
-def test_vsd_sum_rcm_zeroes_nan_sample_loss_and_grad(use_loss_mask: bool) -> None:
-    """sum_rcm should zero loss and grad when a sample's pseudo-target gradient is NaN."""
-    gen_sum_rcm = [torch.ones(1, 1, 1, 1, requires_grad=True)]  # [C,T,H,W]
+def test_vsd_per_instance_sum_zeroes_nan_sample_loss_and_grad(use_loss_mask: bool) -> None:
+    """per_instance_sum should zero loss and grad when a sample's pseudo-target gradient is NaN."""
+    gen_per_instance_sum = [torch.ones(1, 1, 1, 1, requires_grad=True)]  # [C,T,H,W]
     raw_grad = [torch.full((1, 1, 1, 1), float("nan"))]  # [C,T,H,W]
     weight_reference = [torch.zeros(1, 1, 1, 1)]  # [C,T,H,W]
     loss_mask = [torch.ones(1, 1, 1)] if use_loss_mask else None  # [T,H,W]
 
-    loss_sum_rcm = variational_score_distillation_loss_from_gradient(
-        gen_sum_rcm,
+    loss_per_instance_sum = variational_score_distillation_loss_from_gradient(
+        gen_per_instance_sum,
         raw_grad,
         weight_reference,
         loss_mask=loss_mask,
-        reduction="sum_rcm",
+        reduction="per_instance_sum",
     )
-    loss_sum_rcm.backward()
+    loss_per_instance_sum.backward()
 
-    assert loss_sum_rcm.item() == pytest.approx(0.0)
-    assert torch.allclose(gen_sum_rcm[0].grad, torch.zeros_like(gen_sum_rcm[0]))  # [C,T,H,W]
+    assert loss_per_instance_sum.item() == pytest.approx(0.0)
+    assert torch.allclose(gen_per_instance_sum[0].grad, torch.zeros_like(gen_per_instance_sum[0]))  # [C,T,H,W]
 
 
 @pytest.mark.L0
@@ -166,9 +166,36 @@ def test_vsd_sum_rcm_zeroes_nan_sample_loss_and_grad(use_loss_mask: bool) -> Non
 def test_public_loss_exports_are_explicit() -> None:
     assert common_loss_module.__all__ == (
         "VSDLossReduction",
+        "make_vsd_pseudo_target",
         "variational_score_distillation_loss",
         "variational_score_distillation_loss_from_gradient",
     )
+
+
+@pytest.mark.L0
+@pytest.mark.CPU
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_pseudo_target_is_detached_and_preserves_normalizer_precision(dtype: torch.dtype) -> None:
+    generated = torch.tensor([10.0, 1.0, 3.0], dtype=dtype, requires_grad=True)  # [3]
+    teacher = torch.zeros(3, dtype=dtype, requires_grad=True)  # [3]
+    direction = torch.full((3,), 2.0, dtype=dtype, requires_grad=True)  # [3]
+    mask = torch.tensor([0.0, 1.0, 1.0])  # [3]
+    target = common_loss_module.make_vsd_pseudo_target(
+        generated,
+        direction,
+        teacher,
+        loss_mask=mask,
+    )  # [3]
+    # Only the two generated elements enter the normalizer: mean(|1|, |3|) = 2.
+    expected_weight = torch.tensor(1.0 / (2.0 + 1e-6), dtype=dtype)  # []
+    expected = generated.detach() - direction.detach() * expected_weight  # [3]
+    torch.testing.assert_close(target, expected, rtol=0, atol=0)
+    assert not target.requires_grad
+    loss = (0.5 * (generated - target).square() * mask).sum()  # []
+    loss.backward()
+    torch.testing.assert_close(generated.grad, (generated.detach() - expected) * mask, check_dtype=False)  # [3]
+    assert teacher.grad is None
+    assert direction.grad is None
 
 
 @pytest.mark.L0

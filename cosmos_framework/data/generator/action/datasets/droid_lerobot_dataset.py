@@ -4,6 +4,7 @@
 import json
 import os
 import random
+from pathlib import Path
 from typing import Any, cast
 
 import numpy as np
@@ -36,16 +37,17 @@ from cosmos_framework.data.generator.action.datasets.droid_lerobot_dataset_confi
     LEROBOT_ROOTS,
     STATE_FEATURES,
 )
-from cosmos_framework.data.generator.action.pose_utils import (
+from cosmos_framework.data.generator.action.utils.episode_filters import normalize_episode_filter_keys
+from cosmos_framework.data.generator.action.utils.pose_utils import (
     PoseConvention,
     build_abs_pose_from_components,
     convert_rotation,
     pose_abs_to_rel,
 )
-from cosmos_framework.data.generator.action.viewpoint_utils import Viewpoint
+from cosmos_framework.data.generator.action.utils.viewpoint_utils import Viewpoint
 from cosmos_framework.utils import log
 
-_FILTER_DICT_PATH = "/scratch/fsw/portfolios/cosmos/projects/cosmos_base_training/users/haolia/workspace/droid_oss_inputs/keep_ranges_1_0_1.json"
+_NORMALIZER_PATH = Path(__file__).parent.parent / "normalizer_stats/droid_lerobot_stats.json"
 
 # 90-degree clockwise rotation about the Z axis (in local frame), converting
 # DROID Franka panda_link8 orientation to the OpenCV camera convention.
@@ -60,34 +62,57 @@ _DROID_TO_OPENCV: np.ndarray = np.array(
 
 
 class DROIDLeRobotDataset(BaseActionLeRobotDataset):
-    """ """
+    """Read an explicit dataset root and optional filters keyed by complete episode IDs.
+
+    URI-based filter metadata also requires filter_dict_source_prefix, the dataset URI prefix.
+    """
 
     EMBODIMENT_TYPE: str = "droid_lerobot"
 
+    def _normalizer_path(self) -> Path:
+        """Bundled DROID stats.
+
+        The base convention would resolve to
+        ``datasets/normalizers/droid_lerobot_backward_framewise_rot6d.json``,
+        which does not exist; the shipped file is ``droid_lerobot_stats.json``
+        one directory up, matching every other action dataset.
+        """
+        return _NORMALIZER_PATH
+
     def __init__(
         self,
-        root: str = "/lustre/fsw/portfolios/cosmos/projects/cosmos_base_training/cosmos3_action_datasets/droid_plus_lerobot_640x360_20260412",
+        root: str,
         fps: float = 15.0,
         chunk_length: int = 16,
         split_seed: int = 42,
         split_val_ratio: float = 0.03,
         split: str = "train",
-        mode: str = "policy",
+        mode: str = "wam",
         pose_convention: PoseConvention = "backward_framewise",
         action_normalization: ActionNormalization | None = None,
         tolerance_s=2e-4,
         viewpoint: Viewpoint = "concat_view",
         use_success_only: bool = False,
-        video_mode: str | None = None,  # TODO (ychao): remove
-        action_space: str = "midtrain",  # TODO (ychao): remove
+        video_mode: str | None = None,  # TODO: remove
+        action_space: str = "midtrain",  # TODO: remove
         use_state: bool = False,
         use_filter_dict: bool = False,
         filter_dict_path: str | None = None,
         enable_fast_init: bool = False,
         max_num_history_actions: int = 0,
         use_image_augmentation: bool = False,
+        # Appended rather than placed next to ``action_normalization``: the
+        # parameters above are positional-or-keyword, so inserting mid-list
+        # would shift every later argument for positional callers.
+        apply_forward_clamp: bool = False,
+        jitter_after_compose: bool = False,
+        filter_dict_source_prefix: str = "",
     ) -> None:
-        """ """
+        """Load a local DROID dataset; filtering requires an explicit JSON path."""
+        if not root:
+            raise ValueError("root must be a non-empty local DROID dataset path")
+        if use_filter_dict and not filter_dict_path:
+            raise ValueError("filter_dict_path is required when use_filter_dict=True")
         super().__init__(
             fps=fps,
             chunk_length=chunk_length,
@@ -100,6 +125,7 @@ class DROIDLeRobotDataset(BaseActionLeRobotDataset):
             pose_convention=pose_convention,
             rotation_format="rot6d",
             action_normalization=action_normalization,
+            apply_forward_clamp=apply_forward_clamp,
             tolerance_s=tolerance_s,
             enable_fast_init=enable_fast_init,
         )
@@ -108,9 +134,10 @@ class DROIDLeRobotDataset(BaseActionLeRobotDataset):
         self._action_space = action_space
         self._use_state = use_state
         self._use_filter_dict = use_filter_dict
-        self._filter_dict_path = filter_dict_path or _FILTER_DICT_PATH
+        self._filter_dict_path = filter_dict_path
         self._max_num_history_actions = max_num_history_actions
         self._use_image_augmentation = use_image_augmentation
+        self._jitter_after_compose = jitter_after_compose
         if max_num_history_actions > 0 and action_space not in ("midtrain", "joint_pos"):
             raise ValueError(
                 f"max_num_history_actions is only supported with action_space='midtrain' or 'joint_pos', got {action_space!r}"
@@ -162,12 +189,14 @@ class DROIDLeRobotDataset(BaseActionLeRobotDataset):
             self._delta_timestamps[_GRIPPER_STATE_FEATURE] = observation_ts
 
         if self._use_filter_dict:
-            with open(self._filter_dict_path) as f:
-                self._filter_dict = json.load(f)
+            assert filter_dict_path is not None  # Validated before dataset initialization.
+            with open(filter_dict_path) as f:
+                self._filter_dict = normalize_episode_filter_keys(json.load(f), source_prefix=filter_dict_source_prefix)
 
         self._image_augmentor: T.Compose | None = None
+        self._color_augmentor: T.ColorJitter | None = None
 
-        # Eager source registration. i4 defers this to its own dataloader's
+        # Eager source registration. Upstream defers this to its own dataloader's
         # ActionUnifiedIterableDataset.assign_worker(); cosmos-framework instead
         # drives the dataset through ActionIterableShuffleDataset (block-striding,
         # which needs the full flat index present in every worker), so we build
@@ -200,7 +229,7 @@ class DROIDLeRobotDataset(BaseActionLeRobotDataset):
         filtered_count = 0
         for episode_id, sample_start, valid_len in episode_spans:
             ep_id_str = meta.episodes[episode_id]["episode_id"]
-            episode_key = f"gs://xembodiment_data/r2d2/r2d2-data-full/{ep_id_str}/recordings/MP4--gs://xembodiment_data/r2d2/r2d2-data-full/{ep_id_str}/trajectory.h5"
+            episode_key = str(ep_id_str)
             ranges = self._filter_dict.get(episode_key)
             if ranges is None:
                 continue
@@ -295,6 +324,21 @@ class DROIDLeRobotDataset(BaseActionLeRobotDataset):
         Left and right exterior cameras are downscaled by 2x so that they
         tile to the same width as the wrist view. The output height is 3H/2.
 
+        By default the full augmentation pipeline (random crop, resize,
+        ColorJitter) runs per view before composition. With
+        ``jitter_after_compose=True`` the pipeline is split around the
+        composition: crop and resize stay per view and run first, because
+        cropping the composite would cut across the tile boundaries, while
+        ColorJitter runs last, on the composite, where the exterior views have
+        already been downscaled. That is 3H/2 x W pixels instead of the
+        3H x W of the three full-size views, so it costs roughly half as much
+        for the same augmentation. Both orderings draw one set of colour
+        factors and apply it to every view, so the views still agree on
+        lighting; what changes is that the exterior views are jittered after
+        downscaling rather than before, which for a random augmentation is a
+        re-parameterization rather than a different distribution. See
+        issue #174.
+
         Returns:
             Composited raw video tensor in ``(T,C,H_out,W)`` float format.
         """
@@ -305,13 +349,16 @@ class DROIDLeRobotDataset(BaseActionLeRobotDataset):
         if self._use_image_augmentation:
             if self._image_augmentor is None:
                 _, _, h, w = wrist.shape
-                self._image_augmentor = T.Compose(
-                    [
-                        T.RandomCrop((int(h * 0.95), int(w * 0.95))),
-                        T.Resize((h, w), antialias=True),
-                        T.ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5, hue=0.08),
-                    ]
-                )
+                transforms: list[Any] = [
+                    T.RandomCrop((int(h * 0.95), int(w * 0.95))),
+                    T.Resize((h, w), antialias=True),
+                ]
+                color_jitter = T.ColorJitter(brightness=0.3, contrast=0.4, saturation=0.5, hue=0.08)
+                if self._jitter_after_compose:
+                    self._color_augmentor = color_jitter
+                else:
+                    transforms.append(color_jitter)
+                self._image_augmentor = T.Compose(transforms)
             n, m = wrist.shape[0], wrist.shape[0] + left.shape[0]
             combined = self._image_augmentor(torch.cat([wrist, left, right], dim=0))
             wrist, left, right = combined[:n], combined[n:m], combined[m:]
@@ -324,6 +371,10 @@ class DROIDLeRobotDataset(BaseActionLeRobotDataset):
         bottom = torch.cat([left, right], dim=-1)  # [T,C,H/2,W]
 
         composite = torch.cat([wrist, bottom], dim=-2)  # [T,C,3H/2,W]
+
+        if self._color_augmentor is not None:
+            composite = self._color_augmentor(composite)
+
         return composite  # [T,C,3H/2,W]
 
     def _build_action_spec(self) -> ActionSpec:

@@ -3,13 +3,17 @@
 
 """DMD2 model using Rectified Flow parameterization for Cosmos3.
 
-Supports two student simulation modes (``simulation_mode`` config field):
+Supports three student simulation modes (``simulation_mode`` config field):
 
-- ``"forward"`` (default): fastgen-style DMD2. The student generates x0 via a single forward pass
-  from a randomly sampled noise level, and the VSD / fake-score losses are computed on re-noised
-  student outputs.
+- ``"forward"`` (default): single-denoising simulation. Clean data examples are noised to a
+  level sampled from ``fixed_step_sampler_config.t_list``, and the student predicts the clean
+  example (via RF velocity) from this noised example in one denoising operation. The VSD /
+  fake-score losses are computed on re-noised student outputs.
 
-- ``"backward"``: rcm-style multi-step rollout. The student always denoises from a pure-noise start
+- ``"forward_random"``: single-denoising simulation from continuously sampled random noise.
+  The VSD / fake-score losses are computed on re-noised student outputs.
+
+- ``"backward"``: multi-step rollout. The student always denoises from a pure-noise start
   (``t_list[0]`` must be 1.0) toward 0, over an iteration-cycled number of ``t_list`` steps (schedule
   prefix). No clean data is blended into the start state. Gradients flow through the last
   ``backward_grad_steps`` student forward passes (1 = last step only, −1 = full BPTT through all steps).
@@ -20,6 +24,7 @@ Reference: https://arxiv.org/abs/2405.14867
 from __future__ import annotations
 
 import collections
+import json
 import time
 from typing import Any, Mapping, Optional, cast
 
@@ -29,44 +34,53 @@ from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 from torch.distributed.checkpoint.filesystem import FileSystemReader  # noqa: F401 - used after OSS release transform
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict, set_model_state_dict
 from torch.nn.modules.module import _IncompatibleKeys
-from torch.nn.utils.clip_grad import clip_grad_norm_
 
 from cosmos_framework.checkpoint.s3_filesystem import S3StorageReader  # noqa: F401 - used after OSS release transform
-from cosmos_framework.utils.lazy_config import LazyDict
 from cosmos_framework.utils.lazy_config import instantiate as lazy_instantiate
 from cosmos_framework.utils import log, misc
-from cosmos_framework.utils.misc import get_local_tensor_if_DTensor
+from cosmos_framework.model.generator.distillation.common_loss import (
+    variational_score_distillation_loss,
+    variational_score_distillation_loss_from_gradient,
+)
+from cosmos_framework.configs.base.defaults.model_config import FixedStepSamplerConfig
+from cosmos_framework.configs.base.experiment.distillation.dmd2_config import DMD2RFConfig
 from cosmos_framework.model.generator.diffusion.samplers.fixed_step import FixedStepSampler
+from cosmos_framework.model.generator.distillation.dmd_common import (
+    DMDTrainingBase,
+    get_data_resolutions,
+    vision_token_count,
+)
+from cosmos_framework.model.generator.distillation.dmd_common import (
+    generated_vision_item_indices as _generated_vision_item_indices,
+)
 from cosmos_framework.model.generator.mot.context_parallel_utils import context_parallel_broadcast_tensor_list
 from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
 from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import tokenize_caption
 from cosmos_framework.model.generator.utils.data_and_condition import (
     GenerationDataClean,
     GenerationDataNoised,
-    build_dense_sound_schedule,
+    _expand_per_sample_to_per_vision_item,
+)
+from cosmos_framework.model.generator.utils.safetensors_loader import (
+    load_language_model as load_language_model_safetensors,
 )
 from cosmos_framework.data.generator.sequence_packing import (
     PackedSequence,
     SequencePlan,
     build_sequence_plans_from_data_batch,
 )
-from cosmos_framework.utils.generator.data_utils import get_vision_data_resolution
-from cosmos_framework.configs.base.experiment.distillation.dmd2_config import DMD2OptimizerConfig, DMD2RFConfig
-from cosmos_framework.model.generator.distillation.common_loss import (
-    variational_score_distillation_loss,
-    variational_score_distillation_loss_from_gradient,
-)
-from cosmos_framework.model.generator.distillation.optimizer import (
-    OptimizerModelView,
-    PhaseOptimizer,
-    PhaseScheduler,
-    iter_torch_optimizers,
-)
+from cosmos_framework.data.generator.sequence_packing.modality import add_special_tokens
 
 __all__: tuple[str, ...] = ("DMD2RFModel",)
 
+_MAX_NUM_TEXT_TOKENS = 4096
 
-class DMD2RFModel(OmniMoTModel):
+
+def _select_items_by_indices(items: list[Any], indices: list[int]) -> list[Any]:
+    return [items[idx] for idx in indices]
+
+
+class DMD2RFModel(DMDTrainingBase, OmniMoTModel):
     """
     DMD2 distillation model using Rectified Flow parameterization.
 
@@ -84,12 +98,36 @@ class DMD2RFModel(OmniMoTModel):
         # self-forcing DMD and keeps inference state dicts student-only.
         self._net_teacher_holder: list[torch.nn.Module] = []
         self._net_fake_score_holder: list[torch.nn.Module] = []
-        config.vlm_config.pretrained_weights.enabled = False
+        self._validate_asymmetric_initialization_config(config)
+        is_inference_mode = bool(getattr(config.parallelism, "enable_inference_mode", False))
+        if not is_inference_mode and not config.load_student_pretrained_weights:
+            config.vlm_config.pretrained_weights.enabled = False
         super().__init__(config)
         self.config: DMD2RFConfig = config
-        assert config.noise_level_parameterization.lower() == "rectified_flow", (
-            "DMD2RF requires rectified_flow parameterization."
-        )
+
+    @staticmethod
+    def _validate_asymmetric_initialization_config(config: DMD2RFConfig) -> None:
+        """Validate copy/load combinations after Hydra experiment overrides."""
+        if config.copy_teacher_weights_to_student and config.load_student_pretrained_weights:
+            raise ValueError(
+                "copy_teacher_weights_to_student and load_student_pretrained_weights are mutually exclusive."
+            )
+        if config.copy_teacher_weights_to_ema and not config.copy_teacher_weights_to_student:
+            raise ValueError("copy_teacher_weights_to_ema requires copy_teacher_weights_to_student.")
+        if config.copy_teacher_weights_to_fake_score and config.load_fake_score_pretrained_weights:
+            raise ValueError(
+                "copy_teacher_weights_to_fake_score and load_fake_score_pretrained_weights are mutually exclusive."
+            )
+        if (
+            config.vlm_config_teacher.model_name != config.vlm_config.model_name
+            and not config.retokenize_text_for_teacher
+        ):
+            raise ValueError("retokenize_text_for_teacher must be True when teacher and student VLMs differ.")
+        if (
+            config.vlm_config_fake_score.model_name != config.vlm_config.model_name
+            and not config.retokenize_text_for_fake_score
+        ):
+            raise ValueError("retokenize_text_for_fake_score must be True when fake-score and student VLMs differ.")
 
     @property
     def net_teacher(self) -> torch.nn.Module:
@@ -117,20 +155,85 @@ class DMD2RFModel(OmniMoTModel):
             num_train_timesteps=float(self.config.rectified_flow_inference_config.num_train_timesteps),
         )
 
+    def _require_fixed_step_sampler_config(self) -> FixedStepSamplerConfig:
+        sampler_cfg = self.config.fixed_step_sampler_config
+        if sampler_cfg is None:
+            raise ValueError("fixed_step_sampler_config is required for fixed-step DMD2 training simulation.")
+        return sampler_cfg
+
     def _needs_fake_score(self) -> bool:
         """Whether this distillation variant builds and trains a fake-score net."""
         return True
 
+    def load_pretrained_model_if_needed(self, *, has_resumable_checkpoint: bool, has_load_path: bool) -> None:
+        """DMD2 manages student/fake-score pretraining inside set_up_model."""
+        if self.config.load_student_pretrained_weights or self.config.load_fake_score_pretrained_weights:
+            log.info("[DMD2RF] Skipping base pretrained callback; DMD2 initialization is handled in set_up_model.")
+            return
+        super().load_pretrained_model_if_needed(
+            has_resumable_checkpoint=has_resumable_checkpoint,
+            has_load_path=has_load_path,
+        )
+
+    def set_up_tokenizers(self) -> None:
+        """Set up student tokenizer plus optional teacher/fake-score tokenizers."""
+        super().set_up_tokenizers()
+        self._vlm_tokenizers_by_net: dict[str, Any] = {"student": self.vlm_tokenizer}
+        self._vlm_configs_by_net: dict[str, Any] = {"student": self.config.vlm_config}
+        self._llm_special_tokens_by_net: dict[str, dict[str, int]] = {"student": self.llm_special_tokens}
+        if self.config.retokenize_text_for_teacher:
+            self._set_up_text_tokenizer_for_net("teacher", self.config.vlm_config_teacher)
+        else:
+            self._vlm_tokenizers_by_net["teacher"] = self.vlm_tokenizer
+            self._vlm_configs_by_net["teacher"] = self.config.vlm_config
+            self._llm_special_tokens_by_net["teacher"] = self.llm_special_tokens
+        if self.config.retokenize_text_for_fake_score:
+            self._set_up_text_tokenizer_for_net("fake_score", self.config.vlm_config_fake_score)
+        else:
+            self._vlm_tokenizers_by_net["fake_score"] = self.vlm_tokenizer
+            self._vlm_configs_by_net["fake_score"] = self.config.vlm_config
+            self._llm_special_tokens_by_net["fake_score"] = self.llm_special_tokens
+
+    def _set_up_text_tokenizer_for_net(self, net_type: str, vlm_config: Any) -> None:
+        """Instantiate the tokenizer used for a non-student denoiser."""
+        processor = lazy_instantiate(vlm_config.tokenizer)
+        tokenizer, special_tokens = add_special_tokens(processor.tokenizer)
+        special_tokens["eos_token_id"] = tokenizer.eos_token_id
+        self._vlm_tokenizers_by_net[net_type] = tokenizer
+        self._vlm_configs_by_net[net_type] = vlm_config
+        self._llm_special_tokens_by_net[net_type] = special_tokens
+
+    def _load_pretrained_weights_for_net(self, net: torch.nn.Module, vlm_config: Any, target_name: str) -> None:
+        """Load VLM pretrained weights into one DMD2 denoiser network."""
+        pretrained_weights = vlm_config.pretrained_weights
+        if not pretrained_weights.enabled:
+            raise ValueError(f"{target_name} requested pretrained weights, but pretrained_weights.enabled is False.")
+        log.info(f"Loading {target_name} reasoner pathway weights from {pretrained_weights.backbone_path}")
+        load_language_model_safetensors(
+            model=net.language_model,
+            checkpoint_path=pretrained_weights.backbone_path,
+            credential_path=pretrained_weights.credentials_path,
+            parallel_dims=self.parallel_dims,
+            checkpoint_format=pretrained_weights.checkpoint_format,
+        )
+        if self.config.diffusion_expert_config.load_weights_from_pretrained:
+            log.info(f"Copying {target_name} understanding pathway weights to generation pathway.")
+            net.language_model.init_moe()
+        log.info(f"Successfully loaded {target_name} pretrained weights.")
+
     @misc.timer("DMD2RFModel: set_up_model")
     def set_up_model(self) -> None:
         t0 = time.time()
+        is_inference_mode = bool(getattr(self.config.parallelism, "enable_inference_mode", False))
         # Build the student net (self.net) and shared components (tokenizer, etc.).
         super().set_up_model()
+        if not is_inference_mode and self.config.load_student_pretrained_weights:
+            self._load_pretrained_weights_for_net(self.net, self.config.vlm_config, "student")
+            if self.config.ema.enabled:
+                self._load_pretrained_weights_for_net(self.net_ema, self.config.vlm_config, "student EMA")
 
-        is_inference_mode = bool(getattr(self.config.parallelism, "enable_inference_mode", False))
         if is_inference_mode:
             log.info("[DMD2RF] set_up_model: inference mode; skipping teacher and fake-score nets.")
-            self.net_discriminator_head = None
             self.denoiser_nets = {"student": self.net}
             self._set_up_fixed_step_sampler()
             torch.cuda.empty_cache()
@@ -155,7 +258,8 @@ class DMD2RFModel(OmniMoTModel):
         self._net_teacher_holder = [self.build_net(self.precision, lora_enabled=False)]
 
         if needs_fake_score:
-            self.config.vlm_config_fake_score.pretrained_weights.enabled = False
+            if not self.config.load_fake_score_pretrained_weights:
+                self.config.vlm_config_fake_score.pretrained_weights.enabled = False
             self.vlm_config = self.config.vlm_config_fake_score
             self._net_fake_score_holder = [self.build_net(self.precision)]
         else:
@@ -180,12 +284,16 @@ class DMD2RFModel(OmniMoTModel):
                 credential_path=self.config.teacher_load_from.credentials,
             )
 
-            self._copy_teacher_weights(target_net=self.net, target_name="student")
-            if needs_fake_score:
+            if self.config.copy_teacher_weights_to_student:
+                self._copy_teacher_weights(target_net=self.net, target_name="student")
+            if needs_fake_score and self.config.copy_teacher_weights_to_fake_score:
                 self._copy_teacher_weights(target_net=self.net_fake_score, target_name="fake score")
 
-            if self.config.ema.enabled:
+            if self.config.ema.enabled and self.config.copy_teacher_weights_to_ema:
                 self.net_ema_worker.copy_to(src_model=self.net_teacher, tgt_model=self.net_ema)
+
+        if needs_fake_score and self.config.load_fake_score_pretrained_weights:
+            self._load_pretrained_weights_for_net(self.net_fake_score, self.config.vlm_config_fake_score, "fake score")
 
         # Optionally override the student with a dedicated student checkpoint
         # (e.g. resuming a distillation run from a mid-training snapshot).
@@ -197,9 +305,6 @@ class DMD2RFModel(OmniMoTModel):
             )
             if self.config.ema.enabled:
                 self.net_ema_worker.copy_to(src_model=self.net, tgt_model=self.net_ema)
-
-        # Discriminator support not implemented yet for cosmos3.
-        self.net_discriminator_head = None
 
         # Freeze the teacher — it is used only for inference during training.
         # Set eval() so dropout / norm running stats stay in inference mode even
@@ -306,196 +411,23 @@ class DMD2RFModel(OmniMoTModel):
         log.info(set_model_state_dict(net, _state_dict, options=StateDictOptions(strict=False)))
         del _state_dict, _new_state_dict
 
-    # ------------------------ Optimizers & schedulers ------------------------
-
-    def init_optimizer_scheduler(
-        self, optimizer_config: DMD2OptimizerConfig, scheduler_config: LazyDict
-    ) -> tuple[PhaseOptimizer, PhaseScheduler]:
-        """Create optimizers/schedulers for student (net) and critic (fake_score)."""
-        opt_net = lazy_instantiate(optimizer_config.net, model=OptimizerModelView(self.net))
-        sched_net = lazy_instantiate(scheduler_config, optimizer=opt_net)
-        opt_fake = lazy_instantiate(optimizer_config.fake_score, model=OptimizerModelView(self.net_fake_score))
-        sched_fake = lazy_instantiate(scheduler_config, optimizer=opt_fake)
-        return (
-            PhaseOptimizer({"net": opt_net, "fake_score": opt_fake}),
-            PhaseScheduler({"net": sched_net, "fake_score": sched_fake}),
-        )
-
-    def get_phase(self, iteration: int) -> str:
-        """Return the current training phase: ``"student"`` or ``"critic"``."""
-        assert not (self.config.warmup_student_steps and self.config.warmup_critic_steps)
-        if iteration < self.config.warmup_critic_steps:
-            return "critic"
-        elif iteration < self.config.warmup_student_steps:
-            return "student"
-        else:
-            return "student" if iteration % self.config.student_update_freq == 0 else "critic"
-
-    def get_optimizer_key(self, iteration: int) -> str:
-        return "net" if self.get_phase(iteration) == "student" else "fake_score"
-
-    def get_student_iteration(self, iteration: int) -> int:
-        """Effective student iteration index used for EMA scheduling."""
-        if iteration < self.config.warmup_student_steps:
-            return iteration
-        else:
-            steps_after_warmup = (iteration - self.config.warmup_student_steps) // self.config.student_update_freq
-            return self.config.warmup_student_steps + steps_after_warmup
+    # ------------------------ Critic iteration ------------------------
 
     def get_critic_iteration(self, iteration: int) -> int:
-        """Effective critic (fake-score) update index (mirrors rcm ``get_effective_iteration_fake``)."""
+        """Effective critic (fake-score) update index after removing student updates."""
         return iteration - self.get_student_iteration(iteration) - 1
-
-    # ------------------------ training hooks ------------------------
-
-    def on_before_zero_grad(self, optimizer: PhaseOptimizer, scheduler: PhaseScheduler, iteration: int) -> None:
-        del scheduler
-
-        if self.get_phase(iteration) == "critic":
-            # Critic phase: for BF16 optimizers that maintain FP32 master weights, copy the master params
-            # back into the model params before zeroing gradients. This keeps the low-precision model weights
-            # in sync with the authoritative FP32 copy.
-            for net, opt_key in ((self.net_fake_score, "fake_score"), (self.net_discriminator_head, "discriminator")):
-                opt = None if net is None else optimizer.get(opt_key)
-                if opt is None:
-                    continue
-                params, master_params = [], []
-                for inner_opt in iter_torch_optimizers(opt):
-                    param_groups_master = getattr(inner_opt, "param_groups_master", None)
-                    if not getattr(inner_opt, "master_weights", False) or param_groups_master is None:
-                        continue
-                    for group, group_master in zip(inner_opt.param_groups, param_groups_master):
-                        for p, p_master in zip(group["params"], group_master["params"]):
-                            params.append(get_local_tensor_if_DTensor(p.data))
-                            master_params.append(get_local_tensor_if_DTensor(p_master.data))
-                if params:
-                    torch._foreach_copy_(params, master_params)
-        elif self.get_phase(iteration) == "student":
-            # Student phase: update the EMA model using the current student weights.
-            if self.config.ema.enabled:
-                ema_beta = self.ema_beta(self.get_student_iteration(iteration))
-                self.net_ema_worker.update_average(self.net, self.net_ema, beta=ema_beta)
-
-    def zero_grad_for_phase(self, iteration: int) -> None:
-        if self.get_phase(iteration) == "student":
-            self.net.zero_grad(set_to_none=True)
-        else:
-            self.net_fake_score.zero_grad(set_to_none=True)
-            if self.net_discriminator_head is not None:
-                self.net_discriminator_head.zero_grad(set_to_none=True)
 
     # ------------------------ Helper methods and utils for callbacks ------------------------
 
-    def clip_grad_norm_(
-        self,
-        max_norm: float,
-        norm_type: float = 2.0,
-        error_if_nonfinite: bool = False,
-        foreach: Optional[bool] = None,
-    ) -> torch.Tensor:
-        if not self.config.grad_clip:
-            max_norm = 1e12
-        # Clip each network separately so their individual grad norms are bounded.
-        # Return the student norm as the canonical value logged by the trainer.
-        clip_grad_norm_(
-            self.net_fake_score.parameters(),
-            max_norm,
-            norm_type=norm_type,
-            error_if_nonfinite=error_if_nonfinite,
-            foreach=foreach,
-        )
-        if self.net_discriminator_head is not None:
-            clip_grad_norm_(
-                self.net_discriminator_head.parameters(),
-                max_norm,
-                norm_type=norm_type,
-                error_if_nonfinite=error_if_nonfinite,
-                foreach=foreach,
-            )
-        return clip_grad_norm_(
-            self.net.parameters(),
-            max_norm,
-            norm_type=norm_type,
-            error_if_nonfinite=error_if_nonfinite,
-            foreach=foreach,
-        )
 
     @staticmethod
-    def _action_sample_indices(sequence_plans: list[SequencePlan]) -> list[int]:
-        """Original batch positions of samples that carry action data.
-
-        ``packed_sequence.action.*`` and ``gen_data_*.x0_tokens_action`` are dense over
-        action-bearing samples. Mapping a dense action entry back to the original batch
-        position is required to align action-side sigmas with the full-batch sigma tensor.
-        """
-        return [i for i, plan in enumerate(sequence_plans) if plan.has_action]
-
-    def _action_sigmas_from_full(
-        self,
-        sigmas_full: torch.Tensor,
-        sequence_plans: list[SequencePlan],
-    ) -> torch.Tensor | None:
-        """Reindex full-batch sigmas to dense action positions.
-
-        Returns ``None`` when action_gen is off or the batch contains no action samples,
-        so callers can pass the result straight to ``_add_noise_to_input(..., sigmas_action=...)``
-        and fall back to legacy vision-σ behaviour automatically.
-        """
-        if not self.config.action_gen:
-            return None
-        indices = self._action_sample_indices(sequence_plans)
-        if not indices:
-            return None
-        idx = torch.tensor(indices, dtype=torch.long, device=sigmas_full.device)
-        return sigmas_full[idx]  # [n_action, *sigmas_full.shape[1:]]
-
-    def _sound_sigmas_from_full(
-        self,
-        sigmas_full: torch.Tensor,
-        sequence_plans: list[SequencePlan],
-        x0_tokens_sound: list[torch.Tensor] | None,
-    ) -> torch.Tensor | None:
-        """Reindex full-batch sigmas to dense sound positions.
-
-        Sound tokens are dense over samples with ``has_sound=True``. Passing a full-batch
-        sigma tensor directly to ``_add_noise_to_input`` misaligns mixed sound/no-sound
-        batches; this mirrors the base Omni helper path.
-        """
-        if not self.config.sound_gen:
-            return None
-        _, sigmas_sound = build_dense_sound_schedule(
-            sequence_plans, x0_tokens_sound, sigmas_full, sigmas_full
-        )  # None or [n_sound,*sigmas_full.shape[1:]]
-        return sigmas_sound
-
-    @staticmethod
-    def _has_any_noisy_action(packed_action: object) -> bool:
-        """Whether any action-bearing sample has at least one noisy (non-conditioning) frame.
-
-        DMD2 action loss paths multiply by ``(1 - condition_mask)`` so all-conditioning
-        samples already contribute zero gradient, but the forward pass is still launched
-        and the adaptive VSD weight ``1/(|g - t| + ε)`` can spike to 1/ε on a fully-masked
-        batch. Skipping the loss explicitly avoids both the wasted compute and the numerical
-        edge case.
-        """
-        if packed_action is None:
-            return False
-        condition_masks = getattr(packed_action, "condition_mask", None)
-        if condition_masks is None:
-            return False
-        for cm in condition_masks:
-            if (1.0 - cm).any():
-                return True
-        return False
-
-    @staticmethod
-    def _flow_matching_sum_rcm_loss(
+    def _flow_matching_per_instance_sum_loss(
         pred: list[torch.Tensor],
         target: list[torch.Tensor],
         condition_mask: list[torch.Tensor],
         has_valid_tokens: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute RCM-style fake-score FM loss: per-instance active-element sum."""
+        """Compute fake-score FM loss as per-instance active-element sum."""
         if not has_valid_tokens:
             dummy_loss = 0.0 * sum(p.sum() for p in pred)  # scalar
             return dummy_loss, dummy_loss.unsqueeze(0)  # scalar, [1]
@@ -516,36 +448,51 @@ class DMD2RFModel(OmniMoTModel):
         gen_data_clean: GenerationDataClean,
     ) -> tuple[list[str], list[int]]:
         """Return per-sample resolution and token count for RF noise sampling."""
-        data_resolutions: list[str] = []
-        if "image_size" in data_batch:
-            for i in range(gen_data_clean.batch_size):
-                img_size = data_batch["image_size"][i]  # [1,4] or [4]
-                if img_size.dim() == 2:
-                    img_size = img_size[0]  # [4]
-                target_h = int(img_size[0].item())
-                target_w = int(img_size[1].item())
-                data_resolutions.append(get_vision_data_resolution((target_h, target_w)))
-        else:
-            data_resolutions = [self.config.resolution] * gen_data_clean.batch_size
-
-        num_tokens_per_sample = [x.shape[2] * x.shape[3] * x.shape[4] for x in gen_data_clean.x0_tokens_vision]
+        data_resolutions = get_data_resolutions(data_batch, gen_data_clean.batch_size, self.config.resolution)
+        num_tokens_per_vision_item = [vision_token_count(x) for x in gen_data_clean.x0_tokens_vision]
+        generated_vision_item_indices = _generated_vision_item_indices(
+            gen_data_clean.num_vision_items_per_sample,
+            len(num_tokens_per_vision_item),
+        )
+        num_tokens_per_sample = [num_tokens_per_vision_item[idx] for idx in generated_vision_item_indices]
         return data_resolutions, num_tokens_per_sample
+
+    def _sample_critic_noise_level(
+        self,
+        gen_data_student: GenerationDataClean,
+        resolutions: list[str],
+        num_tokens_per_sample: list[int],
+        generated_item_indices: list[int],
+    ) -> tuple[torch.Tensor, torch.Tensor]:  # [B,T_vis], [B,T_vis]
+        """Sample critic noise using rollout lengths and the caller's pre-rollout token counts."""
+        num_frames_per_item = [x.shape[2] for x in gen_data_student.x0_tokens_vision]
+        timesteps, sigmas = self._get_train_noise_level_vision(
+            batch_size=gen_data_student.batch_size,
+            is_image_batch=gen_data_student.is_image_batch,
+            num_vision_latent_frames=[num_frames_per_item[idx] for idx in generated_item_indices],
+            resolutions=resolutions,
+            num_tokens=num_tokens_per_sample,
+        )  # [B,T_vis], [B,T_vis]
+
+        # Broadcast timesteps/sigmas across CP group to ensure consistency.
+        if self.parallel_dims is not None and self.parallel_dims.cp_enabled:
+            timesteps = timesteps.contiguous()  # [B,T_vis]
+            sigmas = sigmas.contiguous()  # [B,T_vis]
+            context_parallel_broadcast_tensor_list([timesteps, sigmas], self.parallel_dims)
+        return timesteps, sigmas
 
     # ------------------------ Checkpointing helpers ------------------------
 
     def model_dict(self) -> dict[str, torch.nn.Module]:
-        model_dict: dict[str, torch.nn.Module] = {
+        return {
             "net": self.net,
             "fake_score": self.net_fake_score,
         }
-        if self.net_discriminator_head:
-            model_dict["discriminator"] = self.net_discriminator_head
-        return model_dict
 
     def load_state_dict(
         self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
     ) -> _IncompatibleKeys:
-        """Load weights for student/EMA (via base class) and for fake_score/discriminator heads.
+        """Load weights for student/EMA (via base class) and for fake_score.
 
         ``net_fake_score`` is held outside the module registry, so route its keys
         to the fake-score net explicitly and keep them out of the base model load.
@@ -554,24 +501,19 @@ class DMD2RFModel(OmniMoTModel):
         """
         strict_requested = strict
         main_state_dict = collections.OrderedDict(
-            (key, value)
-            for key, value in state_dict.items()
-            if not key.startswith(("net_fake_score.", "net_discriminator_head."))
+            (key, value) for key, value in state_dict.items() if not key.startswith("net_fake_score.")
         )
         base_results: _IncompatibleKeys = super().load_state_dict(main_state_dict, strict=False, assign=assign)
 
-        # Partition the flat state dict by prefix into per-head sub-dicts,
-        # stripping the prefix so each head's load_state_dict sees bare keys.
+        # Partition the flat state dict by prefix, stripping the fake-score prefix
+        # so fake_score.load_state_dict sees bare keys.
         fake_score_state_dict = collections.OrderedDict()
-        discriminator_state_dict = collections.OrderedDict()
 
         for k, v in state_dict.items():
             if k.startswith("net_fake_score."):
                 fake_score_state_dict[k.replace("net_fake_score.", "")] = v
-            elif k.startswith("net_discriminator_head."):
-                discriminator_state_dict[k.replace("net_discriminator_head.", "")] = v
 
-        # Accumulate missing/unexpected keys from all heads so the caller gets a
+        # Accumulate missing/unexpected keys from fake_score so the caller gets a
         # unified report matching the contract of nn.Module.load_state_dict.
         missing_keys: list[str] = list(base_results.missing_keys)
         unexpected_keys: list[str] = list(base_results.unexpected_keys)
@@ -588,13 +530,6 @@ class DMD2RFModel(OmniMoTModel):
             log.info("[DMD2RF] load_state_dict: ignoring net_fake_score.* keys in inference mode.")
         elif fake_score_state_dict:
             unexpected_keys += [f"net_fake_score.{key}" for key in fake_score_state_dict]
-
-        if self.net_discriminator_head and discriminator_state_dict:
-            discriminator_results: _IncompatibleKeys = self.net_discriminator_head.load_state_dict(
-                discriminator_state_dict, strict=False, assign=assign
-            )
-            missing_keys += [f"net_discriminator_head.{key}" for key in discriminator_results.missing_keys]
-            unexpected_keys += [f"net_discriminator_head.{key}" for key in discriminator_results.unexpected_keys]
 
         if strict_requested and (missing_keys or unexpected_keys):
             log.warning(
@@ -637,16 +572,23 @@ class DMD2RFModel(OmniMoTModel):
     ) -> torch.Tensor:
         """Sample a noise level for the student from the discrete sigma schedule.
 
-        Mirrors ``sample_from_t_list`` in fastgen: randomly picks one of the predefined sigma values
+        Randomly picks one of the predefined sigma values
         that define the student's multi-step schedule.
 
         Returns:
             Tensor of shape ``(batch_size, 1)`` with sigma values in ``[0, 1]``.
         """
-        t_list = self.config.fixed_step_sampler_config.t_list
+        t_list = DMD2RFModel._require_fixed_step_sampler_config(self).t_list
         t_tensor = torch.tensor(t_list, **self.tensor_kwargs_fp32)  # [len(t_list)]
         ids = torch.randint(0, len(t_list), (batch_size,), device=t_tensor.device)  # [B]
         return t_tensor[ids].unsqueeze(1)  # [B,1]
+
+    def _sample_random_student_sigma(
+        self,
+        batch_size: int,
+    ) -> torch.Tensor:
+        """Sample a continuous random student noise level for capacity-distillation DMD2."""
+        return torch.rand((batch_size, 1), **self.tensor_kwargs_fp32)  # [B,1]
 
     def _pack_and_denoise(
         self,
@@ -681,6 +623,7 @@ class DMD2RFModel(OmniMoTModel):
             raw_state_vision=gen_data_clean.raw_state_vision,
             x0_tokens_vision=[vt.cpu() for vt in gen_data_noised.xt_tokens_vision],
             fps_vision=gen_data_clean.fps_vision,
+            temporal_positions_vision=gen_data_clean.temporal_positions_vision,
             num_vision_items_per_sample=gen_data_clean.num_vision_items_per_sample,
             raw_state_sound=gen_data_clean.raw_state_sound,
             x0_tokens_sound=(
@@ -699,17 +642,18 @@ class DMD2RFModel(OmniMoTModel):
             action_domain_id=gen_data_clean.action_domain_id,
         )
 
-        packed_sequence = self._pack_input_sequence(
-            sequence_plans, input_text_indexes, gen_data_for_packing, timesteps.cpu()
-        )
+        saved_llm_special_tokens = self.llm_special_tokens
+        self.llm_special_tokens = self._llm_special_tokens_by_net[net_type]
+        try:
+            packed_sequence = self._pack_input_sequence(
+                sequence_plans, input_text_indexes, gen_data_for_packing, timesteps.cpu()
+            )
+        finally:
+            self.llm_special_tokens = saved_llm_special_tokens
 
         # Overwrite packed tokens with the actual noised values (already on CUDA)
         assert packed_sequence.vision is not None, "Packed vision data is required"
         packed_sequence.vision.tokens = gen_data_noised.xt_tokens_vision
-        if packed_sequence.action is not None and gen_data_noised.xt_tokens_action is not None:
-            packed_sequence.action.tokens = gen_data_noised.xt_tokens_action
-        if packed_sequence.sound is not None and gen_data_noised.xt_tokens_sound is not None:
-            packed_sequence.sound.tokens = gen_data_noised.xt_tokens_sound
 
         packed_sequence.to_cuda()
 
@@ -727,9 +671,9 @@ class DMD2RFModel(OmniMoTModel):
     ) -> tuple[GenerationDataClean, PackedSequence, torch.Tensor, dict]:
         """Generate x0 from the student network.
 
-        Dispatches to :meth:`_forward_simulation` or :meth:`_backward_simulation` based on
-        ``config.simulation_mode``. ``iteration`` drives the rcm-style rollout-length cycle in
-        backward simulation (ignored by forward simulation).
+        Dispatches to :meth:`_forward_simulation` or :meth:`_backward_simulation`
+        based on ``config.simulation_mode``. ``iteration`` drives the rollout-length cycle
+        in backward simulation (ignored by forward simulation).
 
         Returns:
             Tuple of:
@@ -741,7 +685,7 @@ class DMD2RFModel(OmniMoTModel):
             - ``out_student``: Raw network output dict; kept for FSDP dummy terms when a
               modality has no data in the current batch.
         """
-        if self.config.simulation_mode == "forward":
+        if self.config.simulation_mode in ("forward", "forward_random"):
             return self._forward_simulation(input_text_indexes, sequence_plans, gen_data_clean)
         elif self.config.simulation_mode == "backward":
             return self._backward_simulation(input_text_indexes, sequence_plans, gen_data_clean, iteration)
@@ -754,34 +698,42 @@ class DMD2RFModel(OmniMoTModel):
         sequence_plans: list[SequencePlan],
         gen_data_clean: GenerationDataClean,
     ) -> tuple[GenerationDataClean, PackedSequence, torch.Tensor, dict]:
-        """Generate x0 via a single student forward pass (fastgen-style DMD2).
+        """Generate x0 via a single student forward pass.
 
-        Samples one sigma from the fixed-step schedule, adds noise to clean data, runs the
-        student once, and converts the velocity prediction to x0.  No gradient flows through
-        any re-noising step — all gradient signal is carried by this single forward pass.
+        ``simulation_mode="forward"`` samples sigma from the fixed-step schedule.
+        ``simulation_mode="forward_random"`` samples continuous random sigma. Both modes add
+        noise to clean data, run the student once, and convert the velocity prediction to x0.
+        No gradient flows through any re-noising step; all gradient signal is carried by this
+        single forward pass.
 
-        For single-step distillation the student sees near-pure noise (``sigma = t_list[0]``).
-        For multi-step distillation it sees real data noised to a randomly sampled sigma from ``t_list``.
+        In ``forward`` mode, single-step distillation sees near-pure noise
+        (``sigma = t_list[0]``), while multi-step distillation samples sigma from ``t_list``.
+        In ``forward_random`` mode, the student sees real data noised to continuous random sigma.
         """
         B = gen_data_clean.batch_size
 
         # Sample student noise level
-        sigma_student = self._sample_student_sigma(B)  # [B,1], continuous in [0, 1]
+        if self.config.simulation_mode == "forward_random":
+            sigma_student = self._sample_random_student_sigma(B)  # [B,1]
+        else:
+            sigma_student = self._sample_student_sigma(B)  # [B,1]
+        context_parallel_broadcast_tensor_list([sigma_student], getattr(self, "parallel_dims", None))
         num_train_timesteps = self.config.rectified_flow_inference_config.num_train_timesteps
         timesteps_student = sigma_student * num_train_timesteps  # [B,1] discrete in [0, num_train_timesteps]
+        sigmas_student_vision = _expand_per_sample_to_per_vision_item(
+            sigma_student, gen_data_clean.num_vision_items_per_sample
+        )  # [B_items,1]
 
         # Pack sequence and add noise (following the standard MoT training pipeline)
         packed_sequence = self._pack_input_sequence(
             sequence_plans, input_text_indexes, gen_data_clean, timesteps_student.cpu()
         )
-        sigmas_action_dense = self._action_sigmas_from_full(sigma_student, sequence_plans)
-        sigmas_sound_dense = self._sound_sigmas_from_full(
-            sigma_student, sequence_plans, cast(list[torch.Tensor] | None, gen_data_clean.x0_tokens_sound)
-        )  # None or [n_sound,1]
+        sigmas_action_dense = None
+        sigmas_sound_dense = None
         gen_data_noised = self._add_noise_to_input(
             gen_data_clean,
             packed_sequence,
-            sigma_student,
+            sigmas_student_vision,
             sigmas_action=sigmas_action_dense,
             sigmas_sound=sigmas_sound_dense,
         )
@@ -798,8 +750,9 @@ class DMD2RFModel(OmniMoTModel):
         # Vision x0: zero out conditioned frames so their x0 ≈ xt (clean)
         condition_mask_vision = packed_sequence.vision.condition_mask  # list of [T_i,1,1]
         assert isinstance(condition_mask_vision, list)
+        num_vision_items = len(condition_mask_vision)
         sigma_vision = [
-            sigma_student[i].view(1, 1, 1) * (1.0 - condition_mask_vision[i]) for i in range(B)
+            sigmas_student_vision[i].view(1, 1, 1) * (1.0 - condition_mask_vision[i]) for i in range(num_vision_items)
         ]  # list of [T_i,1,1]
         xt_vision = [xt.to(**self.tensor_kwargs) for xt in gen_data_noised.xt_tokens_vision]  # list of [C,T_i,H_i,W_i]
         gen_x0_vision = self._velocity_to_x0(
@@ -818,6 +771,7 @@ class DMD2RFModel(OmniMoTModel):
             raw_state_vision=gen_data_clean.raw_state_vision,
             x0_tokens_vision=gen_x0_vision,
             fps_vision=gen_data_clean.fps_vision,
+            temporal_positions_vision=gen_data_clean.temporal_positions_vision,
             num_vision_items_per_sample=gen_data_clean.num_vision_items_per_sample,
             raw_state_sound=gen_data_clean.raw_state_sound,
             x0_tokens_sound=gen_x0_sound,
@@ -844,6 +798,21 @@ class DMD2RFModel(OmniMoTModel):
             result.append(xt_next_i.to(**self.tensor_kwargs))
         return result
 
+    def _ode_step_per_sample(
+        self,
+        xt: list[torch.Tensor],  # list of [C,...], current noised tokens
+        v_pred: list[torch.Tensor],  # list of [C,...], velocity predictions
+        noisy_mask: list[torch.Tensor],  # list of [...], broadcastable to xt; 0 for conditioned frames
+        delta_sigma: list[torch.Tensor],  # list of [...], broadcastable per sample
+    ) -> list[torch.Tensor]:  # list of [C,...]
+        """Euler ODE step with a different sigma delta per sample."""
+        result = []
+        for xt_i, v_i, mask_i, delta_i in zip(xt, v_pred, noisy_mask, delta_sigma):
+            delta_i = delta_i.to(device=xt_i.device, dtype=xt_i.dtype)  # [...]
+            xt_next_i = xt_i + delta_i * v_i * mask_i  # [C,...]
+            result.append(xt_next_i.to(**self.tensor_kwargs))  # [C,...]
+        return result
+
     def _sde_step(
         self,
         xt: list[torch.Tensor],  # list of [C,...], current noised tokens
@@ -865,10 +834,10 @@ class DMD2RFModel(OmniMoTModel):
         return result
 
     def _backward_n_steps(self, max_n_steps: int, iteration: int) -> int:
-        """rcm-style rollout length: cycle deterministically by per-net update index modulo max.
+        """Rollout length: cycle deterministically by per-net update index modulo max.
 
-        Matches rcm's ``effective_iteration % max_simulation_steps + 1`` (not iid sampling), so
-        every rollout length in ``[1, max_n_steps]`` is visited in a fixed cycle. Cycling on the
+        Uses ``effective_iteration % max_simulation_steps + 1`` (not iid sampling), so every
+        rollout length in ``[1, max_n_steps]`` is visited in a fixed cycle. Cycling on the
         per-net update counter (rather than the global iteration) keeps the cycle complete even
         when ``student_update_freq`` shares a common factor with ``max_n_steps``. Deterministic in
         ``iteration``, hence identical across ranks without a broadcast.
@@ -877,8 +846,8 @@ class DMD2RFModel(OmniMoTModel):
         update_idx = (
             self.get_student_iteration(iteration) if phase == "student" else self.get_critic_iteration(iteration)
         )
-        # get_critic_iteration is -1 at iteration 0 during critic-only warmup (rcm-faithful but a
-        # negative-modulo quirk); clamp so the cycle starts at n_steps=1 rather than wrapping to max.
+        # get_critic_iteration is -1 at iteration 0 during critic-only warmup; clamp so the
+        # cycle starts at n_steps=1 rather than wrapping to max.
         update_idx = max(update_idx, 0)
         return update_idx % max_n_steps + 1
 
@@ -889,7 +858,7 @@ class DMD2RFModel(OmniMoTModel):
         gen_data_clean: GenerationDataClean,
         iteration: int,
     ) -> tuple[GenerationDataClean, PackedSequence, torch.Tensor, dict]:
-        """Generate x0 via an rcm-style multi-step denoising rollout from pure noise.
+        """Generate x0 via a multi-step denoising rollout from pure noise.
 
         The rollout always starts from pure noise (``t_list[0]`` must be 1.0, so the RF seed
         ``(1 - sigma) * x0 + sigma * eps`` reduces to ``eps`` with zero clean-data leakage) and a
@@ -909,13 +878,14 @@ class DMD2RFModel(OmniMoTModel):
 
         B = gen_data_clean.batch_size
         num_train_timesteps = self.config.rectified_flow_inference_config.num_train_timesteps
-        sample_type = self.config.fixed_step_sampler_config.sample_type
-        t_list = list(self.config.fixed_step_sampler_config.t_list)
+        sampler_cfg = DMD2RFModel._require_fixed_step_sampler_config(self)
+        sample_type = sampler_cfg.sample_type
+        t_list = list(sampler_cfg.t_list)
         assert len(t_list) > 0, "fixed_step_sampler_config.t_list must not be empty"
         full_t_list = t_list if t_list[-1] == 0.0 else t_list + [0.0]
         assert len(full_t_list) > 1, "fixed_step_sampler_config.t_list must contain a nonzero sigma"
 
-        # Pure-noise start contract (rcm / self-forcing style): the schedule must begin at
+        # Pure-noise start contract: the schedule must begin at
         # sigma=1.0 so the rollout seed is pure noise. Under RF interpolation the seed is
         # (1 - sigma) * x0 + sigma * eps; at sigma=1.0 the clean term vanishes (seed == eps),
         # so no clean-data signal leaks into the student generation. t_list[0] < 1.0 would
@@ -924,31 +894,32 @@ class DMD2RFModel(OmniMoTModel):
             f"backward simulation requires t_list[0] == 1.0 for a pure-noise start, got {full_t_list[0]}"
         )
 
-        # rcm-style iteration-cycled trajectory length: keep the pure-noise start (schedule prefix)
-        # and cycle how many denoising steps to run (by per-net update index) before descending to
-        # sigma=0. Fewer steps = a shorter rollout from the SAME pure-noise start, never a
+        # Iteration-cycled trajectory length: keep the pure-noise start (schedule prefix) and
+        # cycle how many denoising steps to run (by per-net update index) before descending to
+        # sigma=0. Fewer steps = a shorter rollout from the same pure-noise start, never a
         # half-noised real-data start.
         nonzero_levels = full_t_list[:-1]  # descending sigmas; nonzero_levels[0] == 1.0
         n_steps = self._backward_n_steps(len(nonzero_levels), iteration)
         full_t_list = nonzero_levels[:n_steps] + [0.0]
-        log.info(f"[DMD2RF] backward_simulation: n_steps={n_steps}, t_list={full_t_list}")
+        log.debug(f"[DMD2RF] backward_simulation: n_steps={n_steps}, t_list={full_t_list}")
         grad_steps = n_steps if backward_grad_steps == -1 else backward_grad_steps
 
         # Pack once at sigma_max to obtain condition masks (fixed throughout the rollout)
         sigma_max = torch.full((B, 1), full_t_list[0], **self.tensor_kwargs_fp32)  # [B,1]
         timesteps_max = sigma_max * num_train_timesteps  # [B,1]
+        sigmas_max_vision = _expand_per_sample_to_per_vision_item(
+            sigma_max, gen_data_clean.num_vision_items_per_sample
+        )  # [B_items,1]
         packed_sequence = self._pack_input_sequence(
             sequence_plans, input_text_indexes, gen_data_clean, timesteps_max.cpu()
         )
         # Initialize noised data: generation frames ≈ pure noise, conditioned frames = x0_clean
-        sigmas_action_dense_init = self._action_sigmas_from_full(sigma_max, sequence_plans)
-        sigmas_sound_dense_init = self._sound_sigmas_from_full(
-            sigma_max, sequence_plans, cast(list[torch.Tensor] | None, gen_data_clean.x0_tokens_sound)
-        )  # None or [n_sound,1]
+        sigmas_action_dense_init = None
+        sigmas_sound_dense_init = None
         gen_data_noised = self._add_noise_to_input(
             gen_data_clean,
             packed_sequence,
-            sigma_max,
+            sigmas_max_vision,
             sigmas_action=sigmas_action_dense_init,
             sigmas_sound=sigmas_sound_dense_init,
         )
@@ -958,36 +929,13 @@ class DMD2RFModel(OmniMoTModel):
         assert isinstance(condition_mask_vision, list)
         noisy_mask_vision = [1.0 - cm for cm in condition_mask_vision]  # list of [T_i,1,1]
 
-        # Condition masks for action / sound — pre-computed once, fixed throughout the rollout
-        condition_mask_action = (
-            packed_sequence.action.condition_mask if packed_sequence.action is not None else None
-        )  # list of [T_i,1] or None
-        condition_mask_sound = (
-            packed_sequence.sound.condition_mask if packed_sequence.sound is not None else None
-        )  # list of [T_i,1] or None
-        noisy_mask_action = (
-            [1.0 - cm for cm in condition_mask_action] if condition_mask_action is not None else None
-        )  # list of [T_i,1] or None
-        cond_mask_sound = (
-            [cm.T for cm in condition_mask_sound] if condition_mask_sound is not None else None
-        )  # list of [1,T_i] or None (transposed for [C_sound,T_sound] broadcasting)
-        noisy_mask_sound = (
-            [1.0 - cm for cm in cond_mask_sound] if cond_mask_sound is not None else None
-        )  # list of [1,T_i] or None
-        has_action = (
-            self.config.action_gen
-            and packed_sequence.action is not None
-            and gen_data_noised.xt_tokens_action is not None
-            and condition_mask_action is not None
-        )
-        has_sound = (
-            self.config.sound_gen
-            and packed_sequence.sound is not None
-            and gen_data_noised.xt_tokens_sound is not None
-            and condition_mask_sound is not None
-            and cond_mask_sound is not None
-            and noisy_mask_sound is not None
-        )
+        condition_mask_action = None
+        condition_mask_sound = None
+        noisy_mask_action = None
+        cond_mask_sound = None
+        noisy_mask_sound = None
+        has_action = False
+        has_sound = False
 
         out_student: dict = {}
         x0_pred_vision: list[torch.Tensor] = []
@@ -997,6 +945,9 @@ class DMD2RFModel(OmniMoTModel):
         for count, (sigma_cur_val, sigma_next_val) in enumerate(zip(full_t_list[:-1], full_t_list[1:])):
             sigma_cur = torch.full((B, 1), sigma_cur_val, **self.tensor_kwargs_fp32)  # [B,1]
             timesteps_cur = sigma_cur * num_train_timesteps  # [B,1]
+            sigmas_cur_vision = _expand_per_sample_to_per_vision_item(
+                sigma_cur, gen_data_clean.num_vision_items_per_sample
+            )  # [B_items,1]
 
             # Gradient enabled for the last `grad_steps` steps; all prior steps run under no_grad
             enable_grad = count >= n_steps - grad_steps
@@ -1014,7 +965,10 @@ class DMD2RFModel(OmniMoTModel):
             xt_vision = [
                 xt.to(**self.tensor_kwargs) for xt in gen_data_noised.xt_tokens_vision
             ]  # list of [C,T_i,H_i,W_i]
-            sigma_vision = [sigma_cur[i].view(1, 1, 1) * noisy_mask_vision[i] for i in range(B)]  # list of [T_i,1,1]
+            num_vision_items = len(noisy_mask_vision)
+            sigma_vision = [
+                sigmas_cur_vision[i].view(1, 1, 1) * noisy_mask_vision[i] for i in range(num_vision_items)
+            ]  # list of [T_i,1,1]
             x0_pred_vision = self._velocity_to_x0(
                 xt_vision, out_student["preds_vision"], sigma_vision
             )  # list of [C,T_i,H_i,W_i]
@@ -1051,24 +1005,13 @@ class DMD2RFModel(OmniMoTModel):
                 # Only xt_tokens_* fields are consumed by _pack_and_denoise; sigmas_vision is
                 # set for correctness but is not read by the packing logic.
                 sigma_next_tensor = torch.full((B, 1), sigma_next_val, **self.tensor_kwargs_fp32)  # [B,1]
+                sigmas_next_vision = _expand_per_sample_to_per_vision_item(
+                    sigma_next_tensor, gen_data_clean.num_vision_items_per_sample
+                )  # [B_items,1]
                 sigmas_vision_next = [
-                    sigma_next_tensor[i].view(1, 1, 1) * noisy_mask_vision[i] for i in range(B)
+                    sigmas_next_vision[i].view(1, 1, 1) * noisy_mask_vision[i] for i in range(num_vision_items)
                 ]  # list of [T_i,1,1]
                 sigmas_sound_next = None
-                if has_sound:
-                    assert condition_mask_sound is not None
-                    assert gen_data_noised.xt_tokens_sound is not None
-                    sigmas_sound_dense_next = self._sound_sigmas_from_full(
-                        sigma_next_tensor,
-                        sequence_plans,
-                        cast(list[torch.Tensor] | None, gen_data_clean.x0_tokens_sound),
-                    )  # [n_sound,1]
-                    assert sigmas_sound_dense_next is not None
-                    sigmas_sound_next = [
-                        sigmas_sound_dense_next[i].view(-1, 1)[: gen_data_noised.xt_tokens_sound[i].shape[1]].T
-                        * (1.0 - condition_mask_sound[i].T)
-                        for i in range(len(gen_data_noised.xt_tokens_sound))
-                    ]  # list of [1,T_i]
                 gen_data_noised = GenerationDataNoised(
                     batch_size=B,
                     epsilon_vision=gen_data_noised.epsilon_vision,
@@ -1091,6 +1034,7 @@ class DMD2RFModel(OmniMoTModel):
             raw_state_vision=gen_data_clean.raw_state_vision,
             x0_tokens_vision=x0_pred_vision,
             fps_vision=gen_data_clean.fps_vision,
+            temporal_positions_vision=gen_data_clean.temporal_positions_vision,
             num_vision_items_per_sample=gen_data_clean.num_vision_items_per_sample,
             raw_state_sound=gen_data_clean.raw_state_sound,
             x0_tokens_sound=x0_pred_sound,
@@ -1127,21 +1071,90 @@ class DMD2RFModel(OmniMoTModel):
         # may have recursively re-enabled train() on the parent module.
         self.net_teacher.eval().requires_grad_(False)
 
+    def _extract_raw_captions_for_retokenization(self, data_batch: dict[str, Any]) -> list[str]:
+        """Read raw captions from the batch for a denoiser-specific tokenizer."""
+        captions = data_batch.get(self.input_caption_key)
+        if captions is None and self.input_caption_key != "ai_caption":
+            captions = data_batch.get("ai_caption")
+        if captions is None:
+            raise KeyError(
+                f"Cannot retokenize text for asymmetric DMD2: missing '{self.input_caption_key}' in data batch."
+            )
+        if isinstance(captions, str):
+            caption_items = [captions]
+        elif isinstance(captions, tuple):
+            caption_items = list(captions)
+        elif isinstance(captions, list):
+            caption_items = []
+            for caption in captions:
+                if isinstance(caption, list):
+                    caption_items.extend(caption)
+                else:
+                    caption_items.append(caption)
+        else:
+            raise TypeError(f"Unsupported caption batch type for retokenization: {type(captions)}")
+        return [json.dumps(caption) if isinstance(caption, dict) else str(caption) for caption in caption_items]
+
+    def _tokenize_raw_captions_for_net(
+        self,
+        captions: list[str],
+        net_type: str,
+        *,
+        is_video: bool,
+    ) -> list[list[int]]:
+        """Tokenize raw captions with the tokenizer attached to ``net_type``."""
+        tokenizer = self._vlm_tokenizers_by_net[net_type]
+        vlm_config = self._vlm_configs_by_net[net_type]
+        return [
+            tokenize_caption(
+                caption,
+                tokenizer,
+                is_video=is_video,
+                use_system_prompt=vlm_config.use_system_prompt,
+            )[:_MAX_NUM_TEXT_TOKENS]
+            for caption in captions
+        ]
+
+    def _build_input_text_indexes_by_net(
+        self,
+        data_batch: dict[str, Any],
+        student_input_text_indexes: list[list[int]],
+    ) -> dict[str, list[list[int]]]:
+        """Return tokenized captions for student, teacher, and fake-score denoisers."""
+        input_text_indexes_by_net = {
+            "student": student_input_text_indexes,
+            "teacher": student_input_text_indexes,
+            "fake_score": student_input_text_indexes,
+        }
+        if self.config.retokenize_text_for_teacher or self.config.retokenize_text_for_fake_score:
+            captions = self._extract_raw_captions_for_retokenization(data_batch)
+            if self.config.retokenize_text_for_teacher:
+                input_text_indexes_by_net["teacher"] = self._tokenize_raw_captions_for_net(
+                    captions, "teacher", is_video=False
+                )
+            if self.config.retokenize_text_for_fake_score:
+                input_text_indexes_by_net["fake_score"] = self._tokenize_raw_captions_for_net(
+                    captions, "fake_score", is_video=False
+                )
+        return input_text_indexes_by_net
+
     def training_step(self, data_batch: dict[str, Any], iteration: int) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
         """Perform a single training step for DMD2 distillation.
 
         Delegates to :meth:`training_step_generator` (student update) or :meth:`training_step_critic`
         (fake-score update) depending on the current iteration phase.
         """
-        # Update stats on how many videos the model has seen
-        if self.parallel_dims is None or self.parallel_dims.cp_rank == 0:
-            self._update_train_stats(data_batch)
+        phase = self.get_phase(iteration)
 
         # Freeze / unfreeze networks according to current phase
         self._setup_grad_requirements(iteration)
 
+        # Update stats on how many videos the model has seen
+        if self.parallel_dims is None or self.parallel_dims.cp_rank == 0:
+            self._update_train_stats(data_batch)
+
         # Load, apply dropout, and tokenize input captions
-        input_text_indexes = self._load_and_tokenize_text_data(data_batch, iteration)
+        student_input_text_indexes = self._load_and_tokenize_text_data(data_batch, iteration)
 
         # Build sequence plans if not present. SequencePlan has the conditioning information.
         sequence_plans = build_sequence_plans_from_data_batch(
@@ -1157,11 +1170,15 @@ class DMD2RFModel(OmniMoTModel):
         data_resolutions, num_vision_tokens_per_sample = self._get_vision_noise_sampling_metadata(
             data_batch, gen_data_clean
         )
+        input_text_indexes_by_net = self._build_input_text_indexes_by_net(
+            data_batch,
+            student_input_text_indexes,
+        )
 
         # The noise addition and denoising happens inside respective phases
-        if self.get_phase(iteration) == "student":
+        if phase == "student":
             output_batch, loss = self.training_step_generator(
-                input_text_indexes,
+                input_text_indexes_by_net,
                 sequence_plans,
                 gen_data_clean,
                 data_resolutions,
@@ -1170,7 +1187,7 @@ class DMD2RFModel(OmniMoTModel):
             )
         else:
             output_batch, loss = self.training_step_critic(
-                input_text_indexes,
+                input_text_indexes_by_net,
                 sequence_plans,
                 gen_data_clean,
                 data_resolutions,
@@ -1184,16 +1201,16 @@ class DMD2RFModel(OmniMoTModel):
 
     def training_step_generator(
         self,
-        input_text_indexes: list[list[int]],
+        input_text_indexes_by_net: Mapping[str, list[list[int]]],
         sequence_plans: list[SequencePlan],
         gen_data_clean: GenerationDataClean,
         data_resolutions: list[str],
         num_vision_tokens_per_sample: list[int],
         iteration: int,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        """Student update step following the fastgen DMD2 algorithm.
+        """Student update step following the DMD2 algorithm.
 
-        1. Student generates x0 (forward simulation: single pass; backward simulation: multi-step rollout).
+        1. Student generates x0 (forward simulation: noised clean data; backward simulation: multi-step rollout).
         2. Student x0 is re-noised at a random sigma for the critic networks.
         3. Teacher and fake-score predict x0 on the re-noised data.
         4. VSD loss drives the student.
@@ -1205,37 +1222,33 @@ class DMD2RFModel(OmniMoTModel):
 
         # 1. Student generates x0 (gradient flows through here)
         gen_data_student, packed_student, _, out_student = self._gen_data_from_student(
-            input_text_indexes, sequence_plans, gen_data_clean, iteration
+            input_text_indexes_by_net["student"],
+            sequence_plans,
+            gen_data_clean,
+            iteration,
         )
 
         # 2. Sample critic noise level and re-noise student output for all modalities
-        num_vision_latent_frames = [x.shape[2] for x in gen_data_student.x0_tokens_vision]
-        timesteps_critic, sigmas_critic = self._get_train_noise_level_vision(
-            batch_size=B,
-            is_image_batch=gen_data_student.is_image_batch,
-            num_vision_latent_frames=num_vision_latent_frames,
-            resolutions=data_resolutions,
-            num_tokens=num_vision_tokens_per_sample,
+        generated_vision_item_indices = _generated_vision_item_indices(
+            gen_data_student.num_vision_items_per_sample,
+            len(gen_data_student.x0_tokens_vision),
+        )
+        timesteps_critic, sigmas_critic = self._sample_critic_noise_level(
+            gen_data_student,
+            data_resolutions,
+            num_vision_tokens_per_sample,
+            generated_vision_item_indices,
         )  # [B,1], [B,1]
 
-        # Broadcast timesteps/sigmas across CP group to ensure consistency
-        if self.parallel_dims is not None and self.parallel_dims.cp_enabled:
-            src_rank = 0
-            cp_group = self.parallel_dims.cp_mesh.get_group()
-            global_src_rank = torch.distributed.get_global_rank(cp_group, src_rank)
-            timesteps_critic = timesteps_critic.contiguous()
-            sigmas_critic = sigmas_critic.contiguous()
-            torch.distributed.broadcast(timesteps_critic, src=global_src_rank, group=cp_group)
-            torch.distributed.broadcast(sigmas_critic, src=global_src_rank, group=cp_group)
-
-        sigmas_action_critic = self._action_sigmas_from_full(sigmas_critic, sequence_plans)
-        sigmas_sound_critic = self._sound_sigmas_from_full(
-            sigmas_critic, sequence_plans, cast(list[torch.Tensor] | None, gen_data_student.x0_tokens_sound)
-        )  # None or [n_sound,1]
+        sigmas_critic_vision = _expand_per_sample_to_per_vision_item(
+            sigmas_critic, gen_data_student.num_vision_items_per_sample
+        )  # [B_items,1]
+        sigmas_action_critic = None
+        sigmas_sound_critic = None
         gen_data_noised_critic = self._add_noise_to_input(
             gen_data_student,
             packed_student,
-            sigmas_critic,
+            sigmas_critic_vision,
             sigmas_action=sigmas_action_critic,
             sigmas_sound=sigmas_sound_critic,
         )
@@ -1246,7 +1259,7 @@ class DMD2RFModel(OmniMoTModel):
                 gen_data_student,
                 gen_data_noised_critic,
                 timesteps_critic,
-                input_text_indexes,
+                input_text_indexes_by_net["fake_score"],
                 sequence_plans,
                 net_type="fake_score",
             )
@@ -1263,7 +1276,7 @@ class DMD2RFModel(OmniMoTModel):
                 gen_data_student,
                 gen_data_noised_critic,
                 timesteps_critic,
-                input_text_indexes,
+                input_text_indexes_by_net["teacher"],
                 sequence_plans,
                 net_type="teacher",
             )
@@ -1274,13 +1287,10 @@ class DMD2RFModel(OmniMoTModel):
                 teacher_v,
                 gen_data_noised_critic.sigmas_vision,  # type: ignore[arg-type]
             )
-            log.info(f"student phase, after pack_and_denoise teacher, teacher_x0: {teacher_x0[0].shape}")
-            # Snapshot the pre-CFG conditional x0. teacher_x0 below is overwritten with the
-            # CFG-extrapolated target; keeping the conditional view lets the diagnostics separate
-            # critic weight-drift (fake vs teacher-conditional) from the CFG term (guided vs conditional).
-            teacher_x0_cond = teacher_x0  # list of [C,T_i,H_i,W_i]
+            log.debug(f"student phase, after pack_and_denoise teacher, teacher_x0: {teacher_x0[0].shape}")
             # Optional classifier-free guidance for teacher
             if self.config.teacher_guidance > 1.0:
+                num_vision_items = len(teacher_v)
                 # Tokenize the uncond prompt with the SAME modality formatting as the batch
                 # (image vs video). Hard-coding is_video=False corrupted the uncond prediction
                 # on video batches, biasing the CFG-combined teacher target.
@@ -1288,9 +1298,9 @@ class DMD2RFModel(OmniMoTModel):
                 uncond_text = [
                     tokenize_caption(
                         self.config.teacher_negative_prompt,
-                        self.vlm_tokenizer,
+                        self._vlm_tokenizers_by_net["teacher"],
                         is_video=uncond_is_video,
-                        use_system_prompt=self.vlm_config.use_system_prompt,
+                        use_system_prompt=self._vlm_configs_by_net["teacher"].use_system_prompt,
                     )
                     for _ in range(B)
                 ]
@@ -1312,34 +1322,47 @@ class DMD2RFModel(OmniMoTModel):
                 )
                 teacher_v_guided = [
                     teacher_v[i] + (self.config.teacher_guidance - 1.0) * (teacher_v[i] - teacher_v_uncond[i])
-                    for i in range(B)
+                    for i in range(num_vision_items)
                 ]  # list of [C,T_i,H_i,W_i]
                 teacher_x0 = [
                     teacher_x0[i] + (self.config.teacher_guidance - 1.0) * (teacher_x0[i] - teacher_x0_uncond[i])
-                    for i in range(B)
+                    for i in range(num_vision_items)
                 ]  # list of [C,T_i,H_i,W_i]
 
         # 5. VSD loss — vision (gradient flows into gen_data_student.x0_tokens_vision -> student)
         assert gen_data_student.x0_tokens_vision is not None
         assert packed_student.vision is not None
+        generated_x0_tokens_vision = _select_items_by_indices(
+            gen_data_student.x0_tokens_vision,
+            generated_vision_item_indices,
+        )  # list of [C,T_i,H_i,W_i]
+        generated_teacher_x0 = _select_items_by_indices(
+            teacher_x0, generated_vision_item_indices
+        )  # list of [C,T_i,H_i,W_i]
+        generated_fake_x0 = _select_items_by_indices(fake_x0, generated_vision_item_indices)  # list of [C,T_i,H_i,W_i]
         noisy_mask_vision = [
             (1.0 - cm).to(gen_data_student.x0_tokens_vision[0].dtype)
-            for cm in packed_student.vision.condition_mask  # type: ignore[union-attr]
+            for cm in _select_items_by_indices(
+                packed_student.vision.condition_mask,  # type: ignore[union-attr]
+                generated_vision_item_indices,
+            )
         ]  # list of [T_i,1,1]
         if self.config.vsd_gradient_space == "velocity":
-            vsd_grad_vision = [teacher_v_guided[i] - fake_v[i] for i in range(B)]  # list of [C,T_i,H_i,W_i]
+            vsd_grad_vision = [
+                teacher_v_guided[i] - fake_v[i] for i in generated_vision_item_indices
+            ]  # list of [C,T_i,H_i,W_i]
             vsd_loss = variational_score_distillation_loss_from_gradient(
-                gen_data_student.x0_tokens_vision,
+                generated_x0_tokens_vision,
                 vsd_grad_vision,
-                weight_reference=teacher_x0,
+                weight_reference=generated_teacher_x0,
                 loss_mask=noisy_mask_vision,
                 reduction=self.config.vsd_loss_reduction,
             )
         elif self.config.vsd_gradient_space == "x0":
             vsd_loss = variational_score_distillation_loss(
-                gen_data_student.x0_tokens_vision,
-                teacher_x0,
-                fake_x0,
+                generated_x0_tokens_vision,
+                generated_teacher_x0,
+                generated_fake_x0,
                 loss_mask=noisy_mask_vision,
                 reduction=self.config.vsd_loss_reduction,
             )
@@ -1348,329 +1371,18 @@ class DMD2RFModel(OmniMoTModel):
         total_loss = self.config.loss_scale_sid * vsd_loss
 
 
-        # VSD loss — sound (when configured)
-        if self.config.sound_gen:
-            if gen_data_student.x0_tokens_sound is None:
-                # FSDP dummy: keep student/teacher/fake_score sound params in backward graph
-                total_loss = (
-                    total_loss
-                    + 0.0 * sum(p.sum() for p in out_student["preds_sound"])  # type: ignore[union-attr]
-                    + 0.0 * sum(p.sum() for p in out_fake["preds_sound"])  # type: ignore[union-attr]
-                    + 0.0 * sum(p.sum() for p in out_teacher["preds_sound"])  # type: ignore[union-attr]
-                )
 
-        log.info(
+        log.debug(
             f"Iteration {iteration}, student phase, after vsd_loss, "
             f"vsd loss: {vsd_loss.item():.6f}, total loss: {total_loss.item():.6f}"
         )
-
-        # Diagnostic: track the VSD gradient signal components
-        with torch.no_grad():
-            fake_teacher_diff = torch.stack(
-                [(fake_x0[i] - teacher_x0[i]).abs().mean() for i in range(B)]
-            ).mean()  # scalar
-            gen_x0_vision = gen_data_student.x0_tokens_vision
-            gen_teacher_diff = torch.stack(
-                [(gen_x0_vision[i].detach() - teacher_x0[i]).abs().mean() for i in range(B)]
-            ).mean()  # scalar
-            fake_student_diff = torch.stack(
-                [(fake_x0[i] - gen_x0_vision[i].detach()).abs().mean() for i in range(B)]
-            ).mean()  # scalar
-            # Clean critic-vs-teacher-weight drift: compares fake (conditional, no CFG) against the
-            # teacher's conditional x0, so it is not confounded by the CFG term the way fake_teacher_diff is.
-            fake_teacher_cond_diff = torch.stack(
-                [(fake_x0[i] - teacher_x0_cond[i]).abs().mean() for i in range(B)]
-            ).mean()  # scalar
-            # Magnitude of the CFG extrapolation in x0 space, |teacher_guided - teacher_conditional|.
-            teacher_cfg_term = torch.stack(
-                [(teacher_x0[i] - teacher_x0_cond[i]).abs().mean() for i in range(B)]
-            ).mean()  # scalar
-            diff_ratio_den = gen_teacher_diff.clamp(min=1e-6)  # scalar
-            fake_student_to_gen_teacher_ratio = fake_student_diff / diff_ratio_den  # scalar
-            fake_teacher_to_gen_teacher_ratio = fake_teacher_diff / diff_ratio_den  # scalar
-            dmd_weighted_diag_keys = (
-                "dmd_gen_teacher_diff_masked",
-                "dmd_gen_teacher_diff_masked_image",
-                "dmd_gen_teacher_diff_masked_video",
-                "dmd_gen_teacher_diff_masked_sigma_000_025",
-                "dmd_gen_teacher_diff_masked_sigma_025_050",
-                "dmd_gen_teacher_diff_masked_sigma_050_075",
-                "dmd_gen_teacher_diff_masked_sigma_075_100",
-                "dmd_fake_student_diff_masked",
-                "dmd_fake_student_diff_masked_image",
-                "dmd_fake_student_diff_masked_video",
-                "dmd_fake_student_diff_masked_sigma_000_025",
-                "dmd_fake_student_diff_masked_sigma_025_050",
-                "dmd_fake_student_diff_masked_sigma_050_075",
-                "dmd_fake_student_diff_masked_sigma_075_100",
-                "dmd_fake_teacher_diff_masked_sigma_000_025",
-                "dmd_fake_teacher_diff_masked_sigma_025_050",
-                "dmd_fake_teacher_diff_masked_sigma_050_075",
-                "dmd_fake_teacher_diff_masked_sigma_075_100",
-                "dmd_fake_teacher_cond_diff_masked_sigma_000_025",
-                "dmd_fake_teacher_cond_diff_masked_sigma_025_050",
-                "dmd_fake_teacher_cond_diff_masked_sigma_050_075",
-                "dmd_fake_teacher_cond_diff_masked_sigma_075_100",
-                "dmd_teacher_cfg_term_masked_sigma_000_025",
-                "dmd_teacher_cfg_term_masked_sigma_025_050",
-                "dmd_teacher_cfg_term_masked_sigma_050_075",
-                "dmd_teacher_cfg_term_masked_sigma_075_100",
-                "dmd_fake_student_to_gen_teacher_ratio_masked",
-                "dmd_fake_student_to_gen_teacher_ratio_masked_image",
-                "dmd_fake_student_to_gen_teacher_ratio_masked_video",
-                "dmd_fake_student_to_gen_teacher_ratio_masked_sigma_000_025",
-                "dmd_fake_student_to_gen_teacher_ratio_masked_sigma_025_050",
-                "dmd_fake_student_to_gen_teacher_ratio_masked_sigma_050_075",
-                "dmd_fake_student_to_gen_teacher_ratio_masked_sigma_075_100",
-                "dmd_fake_teacher_to_gen_teacher_ratio_masked",
-                "dmd_fake_teacher_to_gen_teacher_ratio_masked_image",
-                "dmd_fake_teacher_to_gen_teacher_ratio_masked_video",
-                "dmd_fake_teacher_to_gen_teacher_ratio_masked_sigma_000_025",
-                "dmd_fake_teacher_to_gen_teacher_ratio_masked_sigma_025_050",
-                "dmd_fake_teacher_to_gen_teacher_ratio_masked_sigma_050_075",
-                "dmd_fake_teacher_to_gen_teacher_ratio_masked_sigma_075_100",
-                "dmd_vsd_teacher_pull_cosine_masked",
-                "dmd_vsd_teacher_pull_cosine_masked_image",
-                "dmd_vsd_teacher_pull_cosine_masked_video",
-                "dmd_vsd_teacher_pull_cosine_masked_sigma_000_025",
-                "dmd_vsd_teacher_pull_cosine_masked_sigma_025_050",
-                "dmd_vsd_teacher_pull_cosine_masked_sigma_050_075",
-                "dmd_vsd_teacher_pull_cosine_masked_sigma_075_100",
-            )
-            dmd_weighted_diag = {
-                f"dmd_weighted_{key}_{suffix}": torch.zeros((), **self.tensor_kwargs_fp32)  # scalar
-                for key in dmd_weighted_diag_keys
-                for suffix in ("sum", "count")
-            }
-            assert gen_data_noised_critic.sigmas_vision is not None
-            # VSD gradient vector norm: ||(f - t) * w|| per sample, averaged
-            vsd_grad_norms = []
-            for i in range(B):
-                g_fp32 = gen_x0_vision[i].detach().float()  # [C,T,H,W]
-                t_fp32 = teacher_x0[i].float()  # [C,T,H,W]
-                f_fp32 = fake_x0[i].float()  # [C,T,H,W]
-                diff_abs_i = (g_fp32 - t_fp32).abs()  # [C,T,H,W]
-                fake_teacher_diff_abs_i = (f_fp32 - t_fp32).abs()  # [C,T,H,W]
-                fake_student_diff_abs_i = (f_fp32 - g_fp32).abs()  # [C,T,H,W]
-                tc_fp32 = teacher_x0_cond[i].float()  # [C,T,H,W]
-                fake_teacher_cond_diff_abs_i = (f_fp32 - tc_fp32).abs()  # [C,T,H,W]
-                teacher_cfg_term_abs_i = (t_fp32 - tc_fp32).abs()  # [C,T,H,W]
-                mask_i = noisy_mask_vision[i].float().expand_as(diff_abs_i)  # [C,T,H,W]
-                mask_count_i = mask_i.sum()  # scalar
-                sample_count_i = (mask_count_i > 0).float()  # scalar
-                masked_diff_i = (diff_abs_i * mask_i).sum() / mask_count_i.clamp(min=1.0)  # scalar
-                weighted_diff_i = masked_diff_i * sample_count_i  # scalar
-                masked_fake_teacher_diff_i = (fake_teacher_diff_abs_i * mask_i).sum() / mask_count_i.clamp(
-                    min=1.0
-                )  # scalar
-                masked_fake_student_diff_i = (fake_student_diff_abs_i * mask_i).sum() / mask_count_i.clamp(
-                    min=1.0
-                )  # scalar
-                weighted_fake_student_diff_i = masked_fake_student_diff_i * sample_count_i  # scalar
-                masked_fake_teacher_cond_diff_i = (fake_teacher_cond_diff_abs_i * mask_i).sum() / mask_count_i.clamp(
-                    min=1.0
-                )  # scalar
-                masked_teacher_cfg_term_i = (teacher_cfg_term_abs_i * mask_i).sum() / mask_count_i.clamp(
-                    min=1.0
-                )  # scalar
-                masked_diff_ratio_den_i = masked_diff_i.clamp(min=1e-6)  # scalar
-                masked_fake_student_to_gen_teacher_ratio_i = (
-                    masked_fake_student_diff_i / masked_diff_ratio_den_i
-                )  # scalar
-                masked_fake_teacher_to_gen_teacher_ratio_i = (
-                    masked_fake_teacher_diff_i / masked_diff_ratio_den_i
-                )  # scalar
-                weighted_fake_student_to_gen_teacher_ratio_i = (
-                    masked_fake_student_to_gen_teacher_ratio_i * sample_count_i
-                )  # scalar
-                weighted_fake_teacher_to_gen_teacher_ratio_i = (
-                    masked_fake_teacher_to_gen_teacher_ratio_i * sample_count_i
-                )  # scalar
-                teacher_pull_i = (t_fp32 - g_fp32) * mask_i  # [C,T,H,W]
-                sigma_mask_i = noisy_mask_vision[i].float()  # [T,1,1]
-                sigma_count_i = sigma_mask_i.sum()  # scalar
-                sigma_vision_i = gen_data_noised_critic.sigmas_vision[i].detach().float()  # [T,1,1]
-                sigma_i = (sigma_vision_i * sigma_mask_i).sum() / sigma_count_i.clamp(min=1.0)  # scalar
-                if self.config.vsd_gradient_space == "velocity":
-                    teacher_v_fp32 = teacher_v_guided[i].float()  # [C,T,H,W]
-                    fake_v_fp32 = fake_v[i].float()  # [C,T,H,W]
-                    # Convert the velocity-space update to x0-space so this cosine compares like vectors:
-                    # teacher_x0 - fake_x0 = sigma * (fake_v - teacher_v).
-                    vsd_update_i = sigma_vision_i * (fake_v_fp32 - teacher_v_fp32) * mask_i  # [C,T,H,W]
-                    raw_vsd_grad_i = teacher_v_guided[i] - fake_v[i]  # [C,T,H,W]
-                else:
-                    vsd_update_i = (t_fp32 - f_fp32) * mask_i  # [C,T,H,W]
-                    raw_vsd_grad_i = fake_x0[i] - teacher_x0[i]  # [C,T,H,W]
-                cosine_den_i = teacher_pull_i.norm() * vsd_update_i.norm()  # scalar
-                cosine_valid_i = sample_count_i * (cosine_den_i > 1e-12).float()  # scalar
-                cosine_i = (teacher_pull_i * vsd_update_i).sum() / cosine_den_i.clamp(min=1e-12)  # scalar
-                weighted_cosine_i = cosine_i * cosine_valid_i  # scalar
-
-                dmd_weighted_diag["dmd_weighted_dmd_gen_teacher_diff_masked_sum"] += weighted_diff_i
-                dmd_weighted_diag["dmd_weighted_dmd_gen_teacher_diff_masked_count"] += sample_count_i
-                dmd_weighted_diag["dmd_weighted_dmd_fake_student_diff_masked_sum"] += weighted_fake_student_diff_i
-                dmd_weighted_diag["dmd_weighted_dmd_fake_student_diff_masked_count"] += sample_count_i
-                dmd_weighted_diag["dmd_weighted_dmd_fake_student_to_gen_teacher_ratio_masked_sum"] += (
-                    weighted_fake_student_to_gen_teacher_ratio_i
-                )
-                dmd_weighted_diag["dmd_weighted_dmd_fake_student_to_gen_teacher_ratio_masked_count"] += sample_count_i
-                dmd_weighted_diag["dmd_weighted_dmd_fake_teacher_to_gen_teacher_ratio_masked_sum"] += (
-                    weighted_fake_teacher_to_gen_teacher_ratio_i
-                )
-                dmd_weighted_diag["dmd_weighted_dmd_fake_teacher_to_gen_teacher_ratio_masked_count"] += sample_count_i
-                dmd_weighted_diag["dmd_weighted_dmd_vsd_teacher_pull_cosine_masked_sum"] += weighted_cosine_i
-                dmd_weighted_diag["dmd_weighted_dmd_vsd_teacher_pull_cosine_masked_count"] += cosine_valid_i
-                if gen_x0_vision[i].shape[2] == 1:
-                    dmd_weighted_diag["dmd_weighted_dmd_gen_teacher_diff_masked_image_sum"] += weighted_diff_i
-                    dmd_weighted_diag["dmd_weighted_dmd_gen_teacher_diff_masked_image_count"] += sample_count_i
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_student_diff_masked_image_sum"] += (
-                        weighted_fake_student_diff_i
-                    )
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_student_diff_masked_image_count"] += sample_count_i
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_student_to_gen_teacher_ratio_masked_image_sum"] += (
-                        weighted_fake_student_to_gen_teacher_ratio_i
-                    )
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_student_to_gen_teacher_ratio_masked_image_count"] += (
-                        sample_count_i
-                    )
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_teacher_to_gen_teacher_ratio_masked_image_sum"] += (
-                        weighted_fake_teacher_to_gen_teacher_ratio_i
-                    )
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_teacher_to_gen_teacher_ratio_masked_image_count"] += (
-                        sample_count_i
-                    )
-                    dmd_weighted_diag["dmd_weighted_dmd_vsd_teacher_pull_cosine_masked_image_sum"] += weighted_cosine_i
-                    dmd_weighted_diag["dmd_weighted_dmd_vsd_teacher_pull_cosine_masked_image_count"] += cosine_valid_i
-                else:
-                    dmd_weighted_diag["dmd_weighted_dmd_gen_teacher_diff_masked_video_sum"] += weighted_diff_i
-                    dmd_weighted_diag["dmd_weighted_dmd_gen_teacher_diff_masked_video_count"] += sample_count_i
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_student_diff_masked_video_sum"] += (
-                        weighted_fake_student_diff_i
-                    )
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_student_diff_masked_video_count"] += sample_count_i
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_student_to_gen_teacher_ratio_masked_video_sum"] += (
-                        weighted_fake_student_to_gen_teacher_ratio_i
-                    )
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_student_to_gen_teacher_ratio_masked_video_count"] += (
-                        sample_count_i
-                    )
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_teacher_to_gen_teacher_ratio_masked_video_sum"] += (
-                        weighted_fake_teacher_to_gen_teacher_ratio_i
-                    )
-                    dmd_weighted_diag["dmd_weighted_dmd_fake_teacher_to_gen_teacher_ratio_masked_video_count"] += (
-                        sample_count_i
-                    )
-                    dmd_weighted_diag["dmd_weighted_dmd_vsd_teacher_pull_cosine_masked_video_sum"] += weighted_cosine_i
-                    dmd_weighted_diag["dmd_weighted_dmd_vsd_teacher_pull_cosine_masked_video_count"] += cosine_valid_i
-
-                sigma_bin_count_000_025 = sample_count_i * (sigma_i < 0.25).float()  # scalar
-                sigma_bin_count_025_050 = sample_count_i * ((sigma_i >= 0.25) & (sigma_i < 0.50)).float()  # scalar
-                sigma_bin_count_050_075 = sample_count_i * ((sigma_i >= 0.50) & (sigma_i < 0.75)).float()  # scalar
-                sigma_bin_count_075_100 = sample_count_i * (sigma_i >= 0.75).float()  # scalar
-                for sigma_bin_key, sigma_bin_count_i in (
-                    ("dmd_gen_teacher_diff_masked_sigma_000_025", sigma_bin_count_000_025),
-                    ("dmd_gen_teacher_diff_masked_sigma_025_050", sigma_bin_count_025_050),
-                    ("dmd_gen_teacher_diff_masked_sigma_050_075", sigma_bin_count_050_075),
-                    ("dmd_gen_teacher_diff_masked_sigma_075_100", sigma_bin_count_075_100),
-                ):
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_sum"] += masked_diff_i * sigma_bin_count_i
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_count"] += sigma_bin_count_i
-                for sigma_bin_key, sigma_bin_count_i in (
-                    ("dmd_fake_student_diff_masked_sigma_000_025", sigma_bin_count_000_025),
-                    ("dmd_fake_student_diff_masked_sigma_025_050", sigma_bin_count_025_050),
-                    ("dmd_fake_student_diff_masked_sigma_050_075", sigma_bin_count_050_075),
-                    ("dmd_fake_student_diff_masked_sigma_075_100", sigma_bin_count_075_100),
-                ):
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_sum"] += (
-                        masked_fake_student_diff_i * sigma_bin_count_i
-                    )
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_count"] += sigma_bin_count_i
-                for sigma_bin_key, sigma_bin_count_i in (
-                    ("dmd_fake_teacher_diff_masked_sigma_000_025", sigma_bin_count_000_025),
-                    ("dmd_fake_teacher_diff_masked_sigma_025_050", sigma_bin_count_025_050),
-                    ("dmd_fake_teacher_diff_masked_sigma_050_075", sigma_bin_count_050_075),
-                    ("dmd_fake_teacher_diff_masked_sigma_075_100", sigma_bin_count_075_100),
-                ):
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_sum"] += (
-                        masked_fake_teacher_diff_i * sigma_bin_count_i
-                    )
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_count"] += sigma_bin_count_i
-                for sigma_bin_key, sigma_bin_count_i in (
-                    ("dmd_fake_teacher_cond_diff_masked_sigma_000_025", sigma_bin_count_000_025),
-                    ("dmd_fake_teacher_cond_diff_masked_sigma_025_050", sigma_bin_count_025_050),
-                    ("dmd_fake_teacher_cond_diff_masked_sigma_050_075", sigma_bin_count_050_075),
-                    ("dmd_fake_teacher_cond_diff_masked_sigma_075_100", sigma_bin_count_075_100),
-                ):
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_sum"] += (
-                        masked_fake_teacher_cond_diff_i * sigma_bin_count_i
-                    )
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_count"] += sigma_bin_count_i
-                for sigma_bin_key, sigma_bin_count_i in (
-                    ("dmd_teacher_cfg_term_masked_sigma_000_025", sigma_bin_count_000_025),
-                    ("dmd_teacher_cfg_term_masked_sigma_025_050", sigma_bin_count_025_050),
-                    ("dmd_teacher_cfg_term_masked_sigma_050_075", sigma_bin_count_050_075),
-                    ("dmd_teacher_cfg_term_masked_sigma_075_100", sigma_bin_count_075_100),
-                ):
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_sum"] += (
-                        masked_teacher_cfg_term_i * sigma_bin_count_i
-                    )
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_count"] += sigma_bin_count_i
-                for sigma_bin_key, sigma_bin_count_i in (
-                    ("dmd_fake_student_to_gen_teacher_ratio_masked_sigma_000_025", sigma_bin_count_000_025),
-                    ("dmd_fake_student_to_gen_teacher_ratio_masked_sigma_025_050", sigma_bin_count_025_050),
-                    ("dmd_fake_student_to_gen_teacher_ratio_masked_sigma_050_075", sigma_bin_count_050_075),
-                    ("dmd_fake_student_to_gen_teacher_ratio_masked_sigma_075_100", sigma_bin_count_075_100),
-                ):
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_sum"] += (
-                        masked_fake_student_to_gen_teacher_ratio_i * sigma_bin_count_i
-                    )
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_count"] += sigma_bin_count_i
-                for sigma_bin_key, sigma_bin_count_i in (
-                    ("dmd_fake_teacher_to_gen_teacher_ratio_masked_sigma_000_025", sigma_bin_count_000_025),
-                    ("dmd_fake_teacher_to_gen_teacher_ratio_masked_sigma_025_050", sigma_bin_count_025_050),
-                    ("dmd_fake_teacher_to_gen_teacher_ratio_masked_sigma_050_075", sigma_bin_count_050_075),
-                    ("dmd_fake_teacher_to_gen_teacher_ratio_masked_sigma_075_100", sigma_bin_count_075_100),
-                ):
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_sum"] += (
-                        masked_fake_teacher_to_gen_teacher_ratio_i * sigma_bin_count_i
-                    )
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_count"] += sigma_bin_count_i
-                for sigma_bin_key, sigma_bin_count_i in (
-                    ("dmd_vsd_teacher_pull_cosine_masked_sigma_000_025", sigma_bin_count_000_025),
-                    ("dmd_vsd_teacher_pull_cosine_masked_sigma_025_050", sigma_bin_count_025_050),
-                    ("dmd_vsd_teacher_pull_cosine_masked_sigma_050_075", sigma_bin_count_050_075),
-                    ("dmd_vsd_teacher_pull_cosine_masked_sigma_075_100", sigma_bin_count_075_100),
-                ):
-                    cosine_sigma_bin_count_i = cosine_valid_i * sigma_bin_count_i  # scalar
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_sum"] += cosine_i * cosine_sigma_bin_count_i
-                    dmd_weighted_diag[f"dmd_weighted_{sigma_bin_key}_count"] += cosine_sigma_bin_count_i
-
-                # DMD normalization uses the x0-space teacher pull in both modes. In velocity mode
-                # raw_vsd_grad_i remains velocity-space, so this norm is useful as a trend metric
-                # within that mode but should not be compared directly against x0-mode norms.
-                w_i = 1.0 / ((g_fp32 - t_fp32).abs().mean() + 1e-6)  # scalar
-                vsd_grad_i = raw_vsd_grad_i * w_i  # [C,T,H,W]
-                vsd_grad_norms.append(vsd_grad_i.norm())  # scalar
-            vsd_grad_norm = torch.stack(vsd_grad_norms).mean()  # scalar
 
         output_batch: dict[str, torch.Tensor] = {
             "vsd_loss": vsd_loss.detach(),
             "total_generator_loss": total_loss.detach(),
             "sigma": sigmas_critic.detach(),
             "flow_matching_loss_vision_per_instance": vsd_loss.detach().expand(B),  # [B]
-            # Aliases for the WandB callback.
             "dmd_loss_generator": total_loss.detach(),
-            "dmd_loss": vsd_loss.detach(),
-            # VSD diagnostic metrics
-            "dmd_fake_teacher_diff": fake_teacher_diff.detach(),
-            "dmd_fake_teacher_cond_diff": fake_teacher_cond_diff.detach(),
-            "dmd_teacher_cfg_term": teacher_cfg_term.detach(),
-            "dmd_gen_teacher_diff": gen_teacher_diff.detach(),
-            "dmd_fake_student_diff": fake_student_diff.detach(),
-            "dmd_fake_student_to_gen_teacher_ratio": fake_student_to_gen_teacher_ratio.detach(),
-            "dmd_fake_teacher_to_gen_teacher_ratio": fake_teacher_to_gen_teacher_ratio.detach(),
-            "dmd_vsd_grad_norm": vsd_grad_norm.detach(),
-            **{key: value.detach() for key, value in dmd_weighted_diag.items()},
         }
         return output_batch, total_loss
 
@@ -1678,16 +1390,16 @@ class DMD2RFModel(OmniMoTModel):
 
     def training_step_critic(
         self,
-        input_text_indexes: list[list[int]],
+        input_text_indexes_by_net: Mapping[str, list[list[int]]],
         sequence_plans: list[SequencePlan],
         gen_data_clean: GenerationDataClean,
         data_resolutions: list[str],
         num_vision_tokens_per_sample: list[int],
         iteration: int,
     ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
-        """Fake-score update step following the fastgen DMD2 algorithm.
+        """Fake-score update step following the DMD2 algorithm.
 
-        1. Student generates x0 (no grad -- stop gradient).
+        1. Student generates x0 with gradients stopped.
         2. Student x0 is re-noised at a random sigma.
         3. Fake-score learns to denoise the student's distribution via flow-matching loss.
 
@@ -1696,41 +1408,40 @@ class DMD2RFModel(OmniMoTModel):
         """
         B = gen_data_clean.batch_size
 
-        # 1. Student generates x0 (no gradient for critic update)
+        # 1. Student generates x0 with no gradient for the critic update.
         with torch.no_grad():
             gen_data_student, packed_student, _, _ = self._gen_data_from_student(
-                input_text_indexes, sequence_plans, gen_data_clean, iteration
+                input_text_indexes_by_net["student"],
+                sequence_plans,
+                gen_data_clean,
+                iteration,
             )
 
         # 2. Sample critic noise level and re-noise student output for all modalities
-        num_vision_latent_frames = [x.shape[2] for x in gen_data_student.x0_tokens_vision]
-        timesteps_critic, sigmas_critic = self._get_train_noise_level_vision(
-            batch_size=B,
-            is_image_batch=gen_data_student.is_image_batch,
-            num_vision_latent_frames=num_vision_latent_frames,
-            resolutions=data_resolutions,
-            num_tokens=num_vision_tokens_per_sample,
+        generated_vision_item_indices = _generated_vision_item_indices(
+            gen_data_student.num_vision_items_per_sample,
+            len(gen_data_student.x0_tokens_vision),
+        )
+        timesteps_critic, sigmas_critic = self._sample_critic_noise_level(
+            gen_data_student,
+            data_resolutions,
+            num_vision_tokens_per_sample,
+            generated_vision_item_indices,
         )  # [B,1], [B,1]
 
-        # Broadcast timesteps/sigmas across CP group to ensure consistency
-        if self.parallel_dims is not None and self.parallel_dims.cp_enabled:
-            src_rank = 0
-            cp_group = self.parallel_dims.cp_mesh.get_group()
-            global_src_rank = torch.distributed.get_global_rank(cp_group, src_rank)
-            timesteps_critic = timesteps_critic.contiguous()
-            sigmas_critic = sigmas_critic.contiguous()
-            torch.distributed.broadcast(timesteps_critic, src=global_src_rank, group=cp_group)
-            torch.distributed.broadcast(sigmas_critic, src=global_src_rank, group=cp_group)
-
+        sigmas_critic_vision = _expand_per_sample_to_per_vision_item(
+            sigmas_critic, gen_data_student.num_vision_items_per_sample
+        )  # [B_items,1]
+        timesteps_critic_vision = _expand_per_sample_to_per_vision_item(
+            timesteps_critic, gen_data_student.num_vision_items_per_sample
+        )  # [B_items,1]
         with torch.no_grad():
-            sigmas_action_critic = self._action_sigmas_from_full(sigmas_critic, sequence_plans)
-            sigmas_sound_critic = self._sound_sigmas_from_full(
-                sigmas_critic, sequence_plans, cast(list[torch.Tensor] | None, gen_data_student.x0_tokens_sound)
-            )  # None or [n_sound,1]
+            sigmas_action_critic = None
+            sigmas_sound_critic = None
             gen_data_noised_critic = self._add_noise_to_input(
                 gen_data_student,
                 packed_student,
-                sigmas_critic,
+                sigmas_critic_vision,
                 sigmas_action=sigmas_action_critic,
                 sigmas_sound=sigmas_sound_critic,
             )
@@ -1740,13 +1451,13 @@ class DMD2RFModel(OmniMoTModel):
             gen_data_student,
             gen_data_noised_critic,
             timesteps_critic,
-            input_text_indexes,
+            input_text_indexes_by_net["fake_score"],
             sequence_plans,
             net_type="fake_score",
         )
 
         # 4. Flow-matching loss — vision. active_mean preserves sum/active_count
-        # over generated frames; sum_rcm uses RCM's per-instance active-element sum.
+        # over generated frames; per_instance_sum uses per-instance active-element sum.
         rectified_flow = self.rectified_flow_image if gen_data_student.is_image_batch else self.rectified_flow_video
         fake_score_loss_reduction = self.config.fake_score_loss_reduction
         if fake_score_loss_reduction == "active_mean":
@@ -1755,13 +1466,13 @@ class DMD2RFModel(OmniMoTModel):
                 pred=out_fake["preds_vision"],  # type: ignore[arg-type]
                 target=gen_data_noised_critic.vt_target_vision,  # type: ignore[arg-type]
                 condition_mask=packed_student.vision.condition_mask,  # type: ignore[union-attr]
-                timesteps=timesteps_critic,
+                timesteps=timesteps_critic_vision,
                 has_valid_tokens=True,
                 rectified_flow=rectified_flow,
                 normalize_by_active=True,
             )
-        elif fake_score_loss_reduction == "sum_rcm":
-            _, loss_per_instance = self._flow_matching_sum_rcm_loss(
+        elif fake_score_loss_reduction == "per_instance_sum":
+            _, loss_per_instance = self._flow_matching_per_instance_sum_loss(
                 pred=out_fake["preds_vision"],  # type: ignore[arg-type]
                 target=gen_data_noised_critic.vt_target_vision,  # type: ignore[arg-type]
                 condition_mask=packed_student.vision.condition_mask,  # type: ignore[union-attr]
@@ -1769,21 +1480,18 @@ class DMD2RFModel(OmniMoTModel):
             )
         else:
             raise ValueError(f"Unknown fake-score loss reduction: {fake_score_loss_reduction}")
-        loss_fake_score = loss_per_instance.mean() * self.config.loss_scale_fake_score
+        if int(loss_per_instance.shape[0]) != len(gen_data_student.x0_tokens_vision):
+            raise ValueError(
+                "Vision per-instance loss must align with flat vision items, "
+                f"got {int(loss_per_instance.shape[0])} losses and {len(gen_data_student.x0_tokens_vision)} items."
+            )
+        generated_loss_per_instance = loss_per_instance[generated_vision_item_indices]  # [B_gen]
+        loss_fake_score = generated_loss_per_instance.mean() * self.config.loss_scale_fake_score
         total_loss = loss_fake_score
 
 
-        # Flow-matching loss — sound (when configured)
-        if self.config.sound_gen:
-            if not (
-                gen_data_student.x0_tokens_sound is not None
-                and gen_data_noised_critic.xt_tokens_sound is not None
-                and packed_student.sound is not None
-            ):
-                # FSDP dummy: keep fake-score sound params in backward graph
-                total_loss = total_loss + 0.0 * sum(p.sum() for p in out_fake["preds_sound"])  # type: ignore[union-attr]
 
-        log.info(
+        log.debug(
             f"Iteration {iteration}, critic phase, after flow_matching_loss, "
             f"fake_score_loss: {loss_fake_score.item():.6f}, total_loss: {total_loss.item():.6f}"
         )
@@ -1792,9 +1500,7 @@ class DMD2RFModel(OmniMoTModel):
             "fake_score_loss": loss_fake_score.detach(),
             "total_critic_loss": total_loss.detach(),
             "sigma": sigmas_critic.detach(),
-            "flow_matching_loss_vision_per_instance": loss_per_instance.detach(),  # [B]
-            # Aliases for the WandB callback (wandb_log_rcm.py).
+            "flow_matching_loss_vision_per_instance": generated_loss_per_instance.detach(),  # [B_gen]
             "dmd_loss_critic": total_loss.detach(),
-            "dmd_loss": loss_fake_score.detach(),
         }
         return output_batch, total_loss

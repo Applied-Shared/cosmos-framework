@@ -7,8 +7,6 @@ A raw item flows through four independently-swappable roles in a fixed order
 enforced by the loader:
 
     DataDistributor -> RawItemProcessor -> SampleBatcher -> BatchCollator
-
-See docs/superpowers/specs/2026-06-04-modular-dataflow-refactor-design.md.
 """
 
 from __future__ import annotations
@@ -46,6 +44,10 @@ class RawItemProcessor(ABC):
 
 class SampleBatcher(ABC):
     """Consumes a stream of samples and yields groups (the selection strategy)."""
+
+    # Resume cursors may use the final sample only when the batcher guarantees
+    # that yielded groups preserve the distributor stream order.
+    preserves_source_order: bool = False
 
     @abstractmethod
     def batches(self, samples: Iterator[dict]) -> Iterator[list[dict]]:

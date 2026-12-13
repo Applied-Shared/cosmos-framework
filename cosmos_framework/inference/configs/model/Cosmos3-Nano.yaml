@@ -55,7 +55,6 @@ model:
       coeff_gen: null
       coeff_und: null
       method: local
-    log_enc_time_every_n: 100
     lora_alpha: 32
     lora_enabled: false
     lora_rank: 16
@@ -139,7 +138,8 @@ model:
       encode_chunk_frames:
         '256': 68
         '480': 24
-        '720': 12
+        '720': 8
+        '768': 8
       encode_exact_durations:
       - 17
       - 61
@@ -168,7 +168,7 @@ model:
       model_name: nvidia/Cosmos3-Nano-Reasoner
       pretrained_weights:
         _type: cosmos3._src.vfm.configs.base.defaults.vlm.PretrainedWeightsConfig
-        backbone_path: s3://bucket/cosmos3/pretrained/huggingface/Cosmos-Reason/Cosmos3-Nano-Reasoner-bb9c6f5/
+        backbone_path: hf://Qwen/Qwen3-VL-8B-Instruct
         checkpoint_format: null
         credentials_path: credentials/gcp_checkpoint.secret
         enable_gcs_patch_in_boto3: true

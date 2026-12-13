@@ -14,7 +14,7 @@ the Nano baseline except the Cosmos3-Edge deltas sourced verbatim from
 ``inference/configs/model/Cosmos3-Edge.yaml``:
   * ``vlm_config`` swapped from the Qwen3-VL backbone to the Nemotron-3 Dense VL
     backbone (``Nemotron3DenseVLTextForCausalLM`` / ``Nemotron3DenseVLMoTConfig``,
-    ``Nemotron-2B-Dense-VL.json``, ``nvidia/Cosmos3-Edge-Reasoner``,
+    ``Nemotron-2B-Dense-VL.json``, ``nvidia/Cosmos3-Edge``,
     ``build_processor_lazy(repository="nvidia/Cosmos3-Edge")`` tokenizer,
     ``qk_norm_for_text=False``, ``include_visual=None``, ``layer_module=None``).
   * ``resolution`` ``"720"`` -> ``"480"`` (Edge native inference res).
@@ -43,7 +43,6 @@ EDGE_MODEL_CONFIG = dict(
     input_video_key="video",
     joint_attn_implementation="two_way",
     latent_downsample_factor=16,
-    log_enc_time_every_n=100,
     max_action_dim=64,
     max_num_tokens_after_packing=45056,
     num_embodiment_domains=32,
@@ -127,7 +126,7 @@ EDGE_MODEL_CONFIG = dict(
     tokenizer=dict(
         bucket_name="",
         chunk_duration=93,
-        encode_chunk_frames={"256": 68, "480": 24, "720": 12},
+        encode_chunk_frames={"256": 68, "480": 24, "720": 8, "768": 8},
         encode_exact_durations=None,
         keep_decoder_cache=False,
         object_store_credential_path_pretrained="",
@@ -139,16 +138,14 @@ EDGE_MODEL_CONFIG = dict(
     vlm_config=dict(
         # Top-level VLMConfig fields (Cosmos3-Edge.yaml vlm_config.*):
         layer_module=None,  # Edge.yaml vlm_config.layer_module: null (nano="Qwen2MoTDecoderLayer")
-        model_name="nvidia/Cosmos3-Edge-Reasoner",
+        model_name="nvidia/Cosmos3-Edge",
         tie_word_embeddings=False,
         use_system_prompt=False,
         # Edge.yaml sets vlm_config.qk_norm=False; VLMConfig.qk_norm already defaults
         # to False (nano omits it too), so it is intentionally left unset.
         pretrained_weights=dict(
             enabled=False,  # SFT loads from the DCP, not the HF backbone
-            backbone_path=(
-                "s3://bucket/cosmos3/pretrained/huggingface/nvidia/Cosmos3-Edge-Reasoner-590c1c0/"
-            ),  # kept for parity, unused while enabled=False
+            backbone_path=("hf://nvidia/Cosmos3-Edge"),  # kept for parity, unused while enabled=False
             credentials_path="",
             enable_gcs_patch_in_boto3=True,
         ),
@@ -170,7 +167,10 @@ EDGE_MODEL_CONFIG = dict(
         ),
         tokenizer=L(build_processor_lazy)(
             repository="nvidia/Cosmos3-Edge",
-            revision="main",
+            # Pin the public release used to build the matching DCP checkpoint.
+            # A symbolic ``main`` forces Hugging Face's CLI to contact the Hub
+            # even when the exact snapshot is already staged for an offline job.
+            revision="2a00e87e9976dc3ed5533dd18caf4cdbc3a1bcb2",
         ),
     ),
 )

@@ -41,10 +41,14 @@ The sharded format enables efficient distributed saving/loading by:
 
 import dataclasses
 import enum
+import gc
 import multiprocessing
 import os
+import queue
 import re
+import socket
 import time
+from datetime import timedelta
 from multiprocessing import get_context
 from typing import Any, Dict, Optional, Protocol, Tuple, Union, runtime_checkable
 
@@ -52,6 +56,7 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch import nn
+from torch.distributed._shard.sharded_tensor import ShardedTensor
 from torch.distributed.checkpoint.default_planner import create_default_local_load_plan
 from torch.distributed.checkpoint.filesystem import FileSystemReader, FileSystemWriter
 from torch.distributed.checkpoint.metadata import (
@@ -69,11 +74,15 @@ from torch.distributed.checkpoint.stateful import Stateful
 from torch.distributed.tensor import DTensor, Replicate
 from torch.nn.modules.module import _IncompatibleKeys
 
-from cosmos_framework.checkpoint.base import AbstractCheckpointer
+from cosmos_framework.checkpoint.background_store import (
+    build_background_store,
+    reserve_background_store_socket,
+)
+from cosmos_framework.checkpoint.base import AbstractCheckpointer, CheckpointLoadSource
 from cosmos_framework.checkpoint.s3_filesystem import S3StorageReader, S3StorageWriter
+from cosmos_framework.utils.config import CheckpointConfig, JobConfig
 from cosmos_framework.model._base import ImaginaireModel
 from cosmos_framework.utils import callback, distributed, log, misc
-from cosmos_framework.utils.config import CheckpointConfig, JobConfig
 from cosmos_framework.utils.easy_io import easy_io
 from cosmos_framework.utils.generator.rand_state import get_rand_state_dict, set_rand_state_dict
 
@@ -159,6 +168,76 @@ class AsyncMode(str, enum.Enum):
     ASYNC_WITH_PINNED_MEM = "async_with_pinned_mem"
 
 
+# Ceiling on a single async save, enforced by the background process group. This is a budget for the
+# whole write phase rather than for any one rank: ranks that own no unique shard finish in ~1s and
+# then block in DCP's post-write gather, so their timeout starts almost as soon as the write begins
+# and expires while the ranks holding real shards are still uploading. On a 768-node 235B run a
+# healthy save takes 2-3 minutes end to end, but object-store slowdowns have stretched the model
+# shards alone past 40 minutes, so the ceiling is sized for a degraded store, not the expected case.
+BACKGROUND_SAVE_TIMEOUT = timedelta(minutes=60)
+
+# Ceiling on the main process waiting for a result from the background process. Must stay above
+# BACKGROUND_SAVE_TIMEOUT so that a stuck save is reported by the background process (which knows
+# why it failed) instead of surfacing here as an opaque queue timeout.
+SAVE_RESULT_TIMEOUT = timedelta(minutes=70)
+
+
+def _staging_shared_memory_bytes(value: Any, page_size: int) -> int:
+    """Count local tensor allocations, rounded to shared-memory pages.
+
+    CPU staging creates a separate contiguous tensor for every leaf, even when
+    source leaves alias. Count local shards rather than a DTensor's global shape.
+    Scalar tensors also enter shared memory when sent to the background writer.
+    """
+    if isinstance(value, DTensor):
+        return _staging_shared_memory_bytes(value.to_local(), page_size)
+    if isinstance(value, ShardedTensor):
+        return sum(_staging_shared_memory_bytes(shard.tensor, page_size) for shard in value.local_shards())
+    if isinstance(value, torch.Tensor):
+        size = value.numel() * value.element_size()
+        return ((size + page_size - 1) // page_size) * page_size
+    if isinstance(value, dict):
+        return sum(_staging_shared_memory_bytes(item, page_size) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return sum(_staging_shared_memory_bytes(item, page_size) for item in value)
+    return 0
+
+
+def _check_staging_shared_memory(state_dict: dict[str, Any]) -> None:
+    """Reject an async staging allocation that exceeds its shared-memory mount.
+
+    All training ranks participate before allocating. Aggregate ranks sharing
+    a host and mount, then raise on every rank if any mount is too small.
+    """
+    if dist.is_initialized():
+        # Distillation releases its previous staging tree before each save.
+        # Wait for every rank to release it before sampling shared free space;
+        # otherwise an early rank can count a peer's old buffers as still live.
+        dist.barrier()
+    shm = os.statvfs("/dev/shm")
+    required = _staging_shared_memory_bytes(state_dict, os.sysconf("SC_PAGE_SIZE"))
+    local = (socket.gethostname(), os.stat("/dev/shm").st_dev, required, shm.f_bavail * shm.f_frsize)
+    records: list[Any] = [local]
+    if dist.is_initialized():
+        records = [None] * dist.get_world_size()
+        dist.all_gather_object(records, local)
+
+    per_mount: dict[tuple[str, int], tuple[int, int]] = {}
+    for hostname, device, needed, available in records:
+        key = (hostname, device)
+        total, free = per_mount.get(key, (0, available))
+        per_mount[key] = (total + needed, min(free, available))
+    for (hostname, _), (needed, available) in per_mount.items():
+        if needed > available:
+            raise RuntimeError(
+                f"Insufficient /dev/shm for asynchronous checkpoint staging on {hostname}: "
+                f"local training ranks need {needed / 1024**3:.2f} GiB, "
+                f"but {available / 1024**3:.2f} GiB is available. "
+                "Increase the container shared-memory allocation (--shm-size or --ipc=host), "
+                "or use checkpoint.dcp_async_mode_enabled=false for synchronous saves."
+            )
+
+
 class Terminate:
     pass
 
@@ -178,6 +257,8 @@ def save_checkpoint_in_background(
     sender_queue: multiprocessing.Queue,
     config_checkpoint: CheckpointConfig,
     config_job: JobConfig,
+    listen_socket: Optional[socket.socket],
+    port: int,
 ) -> None:
     """
     Handles model checkpoint saving in a separate background process using PyTorch's distributed functionality.
@@ -188,6 +269,9 @@ def save_checkpoint_in_background(
         sender_queue: Queue to send completion signals back to the main process
         config_checkpoint: Configuration settings for checkpoint saving behavior
         config_job: Configuration settings for the training job
+        listen_socket: On rank 0, the socket reserved by the parent for this process group's
+            TCPStore; ``None`` on every other rank
+        port: Port ``listen_socket`` is bound to, broadcast to every rank by the parent
 
     Flow:
         1. Initializes distributed processing environment
@@ -200,19 +284,19 @@ def save_checkpoint_in_background(
         AssertionError: If received object is neither Terminate signal nor valid state dict tuple
 
     Note:
-        - Uses a different port than the main process to avoid conflicts
-        - Disables TorchElastic agent store for checkpoint operations
+        - Serves its store on a port reserved by the parent, so it never competes for one
         - Automatically cleans up distributed process group on exit
     """
-    # Configure distributed environment
-    os.environ["MASTER_PORT"] = str(int(os.environ["MASTER_PORT"]) + 2)
-    os.environ["TORCHELASTIC_USE_AGENT_STORE"] = "False"
-
     # Set up GPU device and distributed processing
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
-    if dist.is_initialized():
-        dist.destroy_process_group()
-    dist.init_process_group(backend="gloo")
+    store = build_background_store(listen_socket, port)
+    dist.init_process_group(
+        backend="gloo",
+        store=store,
+        rank=int(os.environ["RANK"]),
+        world_size=int(os.environ["WORLD_SIZE"]),
+        timeout=BACKGROUND_SAVE_TIMEOUT,
+    )
 
     # Initialize checkpointing mechanism
     checkpoint_handler = DistributedCheckpointer(
@@ -244,9 +328,18 @@ def save_checkpoint_in_background(
             checkpoint_handler.save_state_dict_worker(state_dict, checkpoint_path)
             succeeded = True
         except Exception as e:
-            log.error(f"Error saving checkpoint to {checkpoint_path}: {e}")
+            # Logged from every rank: the ranks that own no unique shard are usually the first to
+            # hit the process group timeout, and rank 0 is typically still inside the collective
+            # with nothing to report, so a rank0-only log loses the only record of why a save died.
+            log.error(f"Error saving checkpoint to {checkpoint_path}: {e}", rank0_only=False)
             # continue because if the thread exits, the main thread keeps on adding to the queue
         finally:
+            # torch.save's local pickler/closure cycles can retain shared storages in GC
+            # generation 2 even after the tensors die. Drop both queue-payload references
+            # and collect in this background process before allowing the next staging
+            # allocation; automatic GC is driven by object count, not storage bytes.
+            del state_dict, received_data
+            gc.collect(2)
             elapsed_time = time.monotonic() - start_time
             log.info(
                 f"Checkpoint save completed in background process. "
@@ -354,8 +447,11 @@ class CustomLoadPlanner(dcp.DefaultLoadPlanner):
         self.dedup = dedup
         self._global_rank = global_rank
 
-        if len(self.keys_to_skip_loading) > 0:
-            log.info(f"Skipping loading of keys that match the following patterns: {self.keys_to_skip_loading}")
+        if self.keys_to_skip_loading:
+            log.warning(
+                f"keys_to_skip_loading={self.keys_to_skip_loading}; checkpoint parameters matching these patterns "
+                "will not be loaded. Set keys_to_skip_loading=[] to load all matching modules."
+            )
 
     def set_up_planner(
         self,
@@ -689,6 +785,16 @@ class DistributedCheckpointer(AbstractCheckpointer):
             self.async_mode = AsyncMode.DISABLED
 
         if self.async_mode == AsyncMode.ASYNC_WITH_PINNED_MEM:
+            # The background process group's TCPStore server lives on rank 0's node. Rank 0
+            # reserves the port here and keeps it bound until its background process adopts the
+            # socket, so nothing on the node can take the port in between; the port number is
+            # broadcast so every background process knows where to connect.
+            self.background_listen_socket = None
+            background_port = [0]
+            if dist.get_rank() == 0:
+                self.background_listen_socket, background_port[0] = reserve_background_store_socket()
+            dist.broadcast_object_list(background_port, src=0)
+
             ctx = get_context("spawn")
             self.mp_queue_send = ctx.Queue()
             self.mp_queue_recv = ctx.Queue()
@@ -699,6 +805,8 @@ class DistributedCheckpointer(AbstractCheckpointer):
                     self.mp_queue_recv,
                     config_checkpoint,
                     config_job,
+                    self.background_listen_socket,
+                    background_port[0],
                 ),
                 daemon=True,
             )
@@ -707,79 +815,68 @@ class DistributedCheckpointer(AbstractCheckpointer):
             self.staging_ckpt_file = None
             self.staging_stream = torch.cuda.Stream()
             self.checkpoint_in_progress = False
+            # A failed result that the per-step poll took off the queue and deliberately did
+            # not act on, held for the blocking wait to raise. See poll_async_save().
+            self.deferred_save_failure: SaveDone | None = None
 
-    def keys_to_resume_during_load(self) -> tuple[set[str], str | None, bool | None]:
+    def keys_to_resume_during_load(self) -> tuple[set[str], CheckpointLoadSource | None]:
         """
-        Determines the keys to resume from the checkpoint and the checkpoint path.
+        Determines the keys to resume from the checkpoint and the checkpoint source.
         If the checkpoint is the latest checkpoint of the same model, then it is a
         normal resume. If the checkpoint is a different model's checkpoint, then it is
         a warm start.
 
-        Args:
-            None
-
         Returns:
             resume_keys: The keys to resume from the checkpoint.
-            checkpoint_path: The path to the checkpoint. If the checkpoint is a different
-            warm_start: Whether to warm start the training from a different model's checkpoint.
-                If the checkpoint is a different model's checkpoint, then this is True.
-                If the checkpoint is the latest checkpoint of the same model, then this is False.
+            source: Resolved path and object-store access, or None to train from scratch.
+                ``source.warm_start`` is True for ``load_path`` warm-start and False for
+                same-job auto-resume.
         """
         latest_checkpoint_file = self._read_latest_checkpoint_file()
 
         resume_keys = []
-        warm_start = None
+        source: CheckpointLoadSource | None = None
 
         if latest_checkpoint_file is not None:
             # 1. Resume training from the latest checkpoint of the same model.
-            warm_start = False
-            checkpoint_path = os.path.join(self.load_dirname, latest_checkpoint_file)
+            # Use save_dirname (not load_dirname): latest_checkpoint.txt is written to the
+            # save bucket, which may differ from the load bucket used only for warm-start.
+            source = self._same_job_load_source(os.path.join(self.save_dirname, latest_checkpoint_file))
             resume_keys.extend(self.CHECKPOINT_KEYS)
 
-        else:
-            if self.load_path and not str(self.load_path).endswith(".pt"):
-                # 2. Warm Start: Resume training from a different model's checkpoint
-                # specified by `load_path`.
-                warm_start = True
-                checkpoint_path = self.load_path
+        elif self.load_path and not str(self.load_path).endswith(".pt"):
+            # 2. Warm Start: Resume training from a different model's checkpoint
+            # specified by `load_path`.
+            checkpoint_path = self.load_path
 
-                if self.load_s3_backend_key:
-                    checkpoint_path = f"s3://{self.config_checkpoint.load_from_object_store.bucket}/{checkpoint_path}"
+            if self.load_s3_backend_key and not str(checkpoint_path).startswith("s3://"):
+                checkpoint_path = f"s3://{self.config_checkpoint.load_from_object_store.bucket}/{checkpoint_path}"
 
-                    # If the path doesn't end with specific checkpoint, read the latest
-                    # checkpoint file to determine the most recent checkpoint iteration.
-                    if not re.search(r"/checkpoints/iter_\d{9}/?$", checkpoint_path):
-                        old_ckpt_path = checkpoint_path
-                        latest_ckpt_path = os.path.join(checkpoint_path, "checkpoints/latest_checkpoint.txt")
+                # If the path doesn't end with specific checkpoint, read the latest
+                # checkpoint file to determine the most recent checkpoint iteration.
+                if not re.search(r"/checkpoints/(?:iter_\d{9}|epoch_\d+)/?$", checkpoint_path):
+                    old_ckpt_path = checkpoint_path
+                    latest_ckpt_path = os.path.join(checkpoint_path, "checkpoints/latest_checkpoint.txt")
 
-                        # If the latest checkpoint file exists, use it to determine the
-                        # checkpoint path. Otherwise, use the original path.
-                        if easy_io.exists(latest_ckpt_path, backend_key=self.load_s3_backend_key):
-                            checkpoint_file = easy_io.load(
-                                latest_ckpt_path, backend_key=self.load_s3_backend_key
-                            ).strip()
-                            checkpoint_path = f"{checkpoint_path}/checkpoints/{checkpoint_file}"
-                        else:
-                            log.warning(
-                                f"Latest checkpoint file {latest_ckpt_path} not found, load from {old_ckpt_path}"
-                            )
-                            checkpoint_path = old_ckpt_path
+                    # If the latest checkpoint file exists, use it to determine the
+                    # checkpoint path. Otherwise, use the original path.
+                    if easy_io.exists(latest_ckpt_path, backend_key=self.load_s3_backend_key):
+                        checkpoint_file = easy_io.load(latest_ckpt_path, backend_key=self.load_s3_backend_key).strip()
+                        checkpoint_path = f"{checkpoint_path}/checkpoints/{checkpoint_file}"
+                    else:
+                        log.warning(f"Latest checkpoint file {latest_ckpt_path} not found, load from {old_ckpt_path}")
+                        checkpoint_path = old_ckpt_path
 
-                if self.load_training_state:
-                    resume_keys.extend(self.CHECKPOINT_KEYS)
-                else:
-                    resume_keys.append("model")
-                    if self.only_load_scheduler_state:
-                        resume_keys.append("scheduler")
+            source = self._warm_start_load_source(checkpoint_path)
+            if self.load_training_state:
+                resume_keys.extend(self.CHECKPOINT_KEYS)
             else:
-                checkpoint_path = None
+                resume_keys.append("model")
+                if self.only_load_scheduler_state:
+                    resume_keys.append("scheduler")
 
-        if len(self.keys_not_to_resume) > 0:
-            for key in self.keys_not_to_resume:
-                assert key in self.CHECKPOINT_KEYS, f"Invalid key to resume: {key} not in {self.CHECKPOINT_KEYS}"
-            resume_keys = [key for key in resume_keys if key not in self.keys_not_to_resume]
-
-        return set(resume_keys), checkpoint_path, warm_start
+        resume_keys = self._filter_resume_keys(set(resume_keys), self.CHECKPOINT_KEYS, source)
+        return resume_keys, source
 
     @misc.timer("checkpoint loading")
     def load(
@@ -792,28 +889,28 @@ class DistributedCheckpointer(AbstractCheckpointer):
         if self.callbacks is not None:
             self.callbacks.on_load_checkpoint_start(model)
 
-        resume_keys, checkpoint_path, warm_start = self.keys_to_resume_during_load()
+        resume_keys, source = self.keys_to_resume_during_load()
         resume_keys = sorted(resume_keys)
-        log.critical(f"Resuming ckpt {checkpoint_path} with keys: {resume_keys}")
+        log.critical(f"Resuming ckpt {source} with keys: {resume_keys}")
 
         iteration = 0
         global_rank = dist.get_rank() if dist.is_initialized() else 0
 
-        if checkpoint_path is not None:
-            self._check_checkpoint_exists(checkpoint_path)
+        if source is not None:
+            self._check_checkpoint_exists(source)
 
             for key in resume_keys:
                 dist.barrier()
 
-                cur_key_ckpt_full_path = os.path.join(checkpoint_path, key)
+                cur_key_ckpt_full_path = os.path.join(source.path, key)
                 log.critical(f"Start loading checkpoint from {cur_key_ckpt_full_path}")
 
-                storage_reader = self.get_storage_reader(cur_key_ckpt_full_path)
+                storage_reader = self.get_storage_reader(cur_key_ckpt_full_path, source)
                 strict_resume = self.config_checkpoint.strict_resume
 
                 # Note that we only allow skipping loading of keys during warm start. If the checkpoint is
                 # the latest checkpoint of the same model, then we don't need to skip any keys.
-                keys_to_skip_loading = self.config_checkpoint.keys_to_skip_loading if warm_start else []
+                keys_to_skip_loading = self.config_checkpoint.keys_to_skip_loading if source.warm_start else []
 
                 # Dedup-load context: when enabled, replicated state is read by a single rank and
                 # broadcast over the device mesh instead of being read redundantly by every rank. The
@@ -845,7 +942,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
                         # Fill in the reads the planner dropped by broadcasting from each leaf's
                         # single reader. Must run before the EMA copy and load_state_dict below.
                         _broadcast_state_dict(_state_dict, global_rank)
-                    if self.config_checkpoint.load_ema_to_reg and warm_start:
+                    if self.config_checkpoint.load_ema_to_reg and source.warm_start:
                         # The model has both net.* and net_ema.* submodules, so _state_dict
                         # contains both sets of keys after dcp.load(). Copy EMA weights into
                         # regular model weights so we can warm-start from EMA (and reset EMA
@@ -898,7 +995,6 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
                     # Use rank-specific key for RNG state to support correct per-rank restoration
                     rng_key = f"rng_state_{dist.get_rank()}"
-                    current_rng_state = get_rand_state_dict()
                     _state_dict = {
                         "grad_scaler": grad_scaler.state_dict(),
                         "iteration": iteration,
@@ -909,7 +1005,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
                         k.startswith(f"{rng_key}.") or k == rng_key for k in metadata.state_dict_metadata.keys()
                     )
                     if rng_key_exists:
-                        _state_dict[rng_key] = current_rng_state
+                        _state_dict[rng_key] = get_rand_state_dict()
 
                     dcp.load(
                         _state_dict,
@@ -919,10 +1015,11 @@ class DistributedCheckpointer(AbstractCheckpointer):
                     )
                     grad_scaler.load_state_dict(_state_dict["grad_scaler"])
                     iteration = _state_dict["iteration"]
-                    set_rand_state_dict(_state_dict.get(rng_key, current_rng_state))
+                    if rng_key_exists:
+                        set_rand_state_dict(_state_dict[rng_key])
 
                 elif key == "dataloader":
-                    if not easy_io.exists(cur_key_ckpt_full_path, backend_key=self.load_s3_backend_key):
+                    if not easy_io.exists(cur_key_ckpt_full_path, backend_key=source.backend_key):
                         log.info(
                             f"Checkpoint {cur_key_ckpt_full_path} does not exist, skip loading dataloader.",
                             rank0_only=False,
@@ -931,7 +1028,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
                     rank = dist.get_rank()
                     dataloader_pkl_path = os.path.join(cur_key_ckpt_full_path, f"rank_{rank}.pkl")
-                    if not easy_io.exists(dataloader_pkl_path, backend_key=self.load_s3_backend_key):
+                    if not easy_io.exists(dataloader_pkl_path, backend_key=source.backend_key):
                         log.info(f"No dataloader checkpoint found at {dataloader_pkl_path}", rank0_only=False)
                         continue
 
@@ -939,7 +1036,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
                     _state_dict = easy_io.load(
                         dataloader_pkl_path,
                         file_format="pkl",
-                        backend_key=self.load_s3_backend_key,
+                        backend_key=source.backend_key,
                     )
                     dataloader_wrapper = _DataloaderWrapper(self.callbacks)
                     if dataloader_wrapper.has_state():
@@ -951,7 +1048,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
             if self.callbacks is not None and resume_keys:
                 # Note that this callback is never used in the codebase.
                 self.callbacks.on_load_checkpoint(model, state_dict={})
-            log.info(f"Loaded checkpoint from {checkpoint_path} in iteration {iteration}")
+            log.info(f"Loaded checkpoint from {source} in iteration {iteration}")
 
         else:
             log.info("Training from scratch.")
@@ -959,7 +1056,9 @@ class DistributedCheckpointer(AbstractCheckpointer):
         torch.cuda.empty_cache()
 
         if self.callbacks is not None:
-            self.callbacks.on_load_checkpoint_end(model, iteration=iteration, checkpoint_path=checkpoint_path)
+            self.callbacks.on_load_checkpoint_end(
+                model, iteration=iteration, checkpoint_path=None if source is None else source.path
+            )
         return iteration
 
     def _checkpoint_async_with_pinned_memory(
@@ -970,10 +1069,14 @@ class DistributedCheckpointer(AbstractCheckpointer):
         from torch.distributed._state_dict_utils import _copy_state_dict, _create_cpu_state_dict
 
         if self.cpu_offload_state_dict is None:
+            _check_staging_shared_memory(state_dict)
             log.info(f"Preparing the CPU memory for staging")
             self.cpu_offload_state_dict = _create_cpu_state_dict(state_dict, pin_memory=True, share_memory=True)
 
         log.info(f"Staging the state_dict in CPU memory")
+        # State tensors alias live parameters and optimizer buffers. Wait for
+        # their updates on the caller's stream before copying the snapshot.
+        self.staging_stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self.staging_stream):
             self.cpu_offload_state_dict = _copy_state_dict(
                 state_dict,
@@ -989,10 +1092,92 @@ class DistributedCheckpointer(AbstractCheckpointer):
         self.checkpoint_in_progress = True
         log.info(f"Submitted checkpoint to background process")
 
+    def _report_save_result(self, save_done: SaveDone) -> bool:
+        """Hand a finished background save to the callbacks, and report whether it succeeded.
+
+        Clearing ``checkpoint_in_progress`` here is what makes the two paths that can pick up
+        a result interchangeable: whichever of :meth:`poll_async_save` and
+        :meth:`_wait_for_previous_async_checkpoint` reaches the queue first consumes the
+        result and dispatches it, and the other then has nothing left to do.
+        """
+        log.info(f"Received checkpoint save result: {save_done}")
+
+        if self.callbacks is not None and save_done.succeeded:
+            self.callbacks.on_save_checkpoint_success(
+                iteration=save_done.iteration, elapsed_time=save_done.elapsed_time
+            )
+        self.checkpoint_in_progress = False
+        return save_done.succeeded
+
+    def poll_async_save(self) -> None:
+        """Confirm a background save that has already finished, without waiting for one that has not.
+
+        A save is only confirmed once its result is taken off the queue, and that is what
+        dispatches ``on_save_checkpoint_success`` -- which drives OneLogger's
+        ``train_iterations_productive_end`` and lets wall-clock retention advance. Left to
+        :meth:`_wait_for_previous_async_checkpoint` alone, the confirmation waits for the
+        *next* save to drain this one, or for :meth:`finalize` on a graceful exit. A job
+        killed abnormally in between -- preemption, cancellation, timeout, node failure --
+        therefore threw away credit for a checkpoint that had been durable on disk for as
+        long as the gap between saves. One job wrote iteration 58500 successfully at
+        10:52:04 and was preempted at 11:32:56 having reached 58856, yet still reported
+        58000 as its last productive iteration.
+
+        Polling once per optimizer step narrows that window to the write itself plus one
+        iteration.
+
+        Unlike the blocking wait, this never adjudicates a result that has not arrived: an
+        empty queue means the write is still running, and a queue that cannot be read is
+        left to the blocking wait at the next save, which has the timeout needed to tell a
+        slow save from a dead background process.
+
+        Nor does it ever end the job -- only success is acted on here. Every rank runs its
+        own background writer and reads its own queue, so a failed save surfaces at a
+        different step on each rank, and a rank that raised while its peers were still
+        writing would drop out of the next collective and hang them rather than bring the
+        job down coherently. The writers' own process group tolerates a stalled save for
+        ``BACKGROUND_SAVE_TIMEOUT``, so the spread between two ranks' results can be most
+        of an hour. A failure is therefore logged here for promptness and left in
+        ``deferred_save_failure`` for :meth:`_wait_for_previous_async_checkpoint`, which
+        every rank reaches together at the next save or at :meth:`finalize` -- the same
+        place, and the same iteration, as before this poll existed.
+        """
+        if (
+            self.async_mode != AsyncMode.ASYNC_WITH_PINNED_MEM
+            or not self.checkpoint_in_progress
+            or self.deferred_save_failure is not None
+        ):
+            return
+
+        try:
+            save_done: SaveDone = self.mp_queue_recv.get_nowait()
+        except queue.Empty:
+            return
+        except Exception as e:
+            log.error(f"Error polling for checkpoint save result: {e}", rank0_only=False)
+            return
+
+        if save_done.succeeded:
+            self._report_save_result(save_done)
+            return
+
+        # Leaving ``checkpoint_in_progress`` set is what keeps the blocking wait engaged, so
+        # the verdict is still reached -- just where all ranks reach it at once.
+        log.error(
+            f"Checkpoint save failed in the background process: {save_done}. "
+            f"Training will stop at the next checkpoint milestone.",
+            rank0_only=False,
+        )
+        self.deferred_save_failure = save_done
+
     def _wait_for_previous_async_checkpoint(self) -> None:
         """
         Gets the results of previously submitted checkpoints.
         Pass them to callbacks if checkpoint succeeded.
+
+        Also the single place a failed save is allowed to stop the job, because every rank
+        arrives here at the same iteration; :meth:`poll_async_save` defers failures it
+        picked up mid-step rather than raising off-step.
         """
         assert self.async_mode == AsyncMode.ASYNC_WITH_PINNED_MEM, "Async mode must be AsyncMode.ASYNC_WITH_PINNED_MEM"
 
@@ -1001,24 +1186,20 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
         success = False
         try:
-            log.info(f"Waiting for checkpoint save result")
+            if self.deferred_save_failure is not None:
+                save_done: SaveDone = self.deferred_save_failure
+                self.deferred_save_failure = None
+            else:
+                log.info(f"Waiting for checkpoint save result")
 
-            # Note that we set a timeout of 1 hour to avoid blocking the main process
-            # indefinitely. Gloo and NCCL timeouts are ~30 minutes, so this timeout
-            # should typically be sufficient.
-            save_done: SaveDone = self.mp_queue_recv.get(timeout=3600)
+                # Bounded so the main process never blocks indefinitely. Kept above
+                # BACKGROUND_SAVE_TIMEOUT so the background process reports the real failure first.
+                save_done = self.mp_queue_recv.get(timeout=SAVE_RESULT_TIMEOUT.total_seconds())
 
-            log.info(f"Received checkpoint save result: {save_done}")
-
-            if self.callbacks is not None and save_done.succeeded:
-                self.callbacks.on_save_checkpoint_success(
-                    iteration=save_done.iteration, elapsed_time=save_done.elapsed_time
-                )
-            self.checkpoint_in_progress = False
-            success = save_done.succeeded
+            success = self._report_save_result(save_done)
 
         except Exception as e:
-            log.error(f"Error waiting for checkpoint save result: {e}")
+            log.error(f"Error waiting for checkpoint save result: {e}", rank0_only=False)
 
         if not success:
             # Terminate training execution upon a failed checkpoint save attempt.
@@ -1036,10 +1217,14 @@ class DistributedCheckpointer(AbstractCheckpointer):
             )
         return FileSystemWriter(path=checkpoint_path)
 
-    def get_storage_reader(self, checkpoint_path: str) -> Union[S3StorageReader, FileSystemReader]:
-        if self.load_from_object_store:
+    def get_storage_reader(
+        self,
+        checkpoint_path: str,
+        source: CheckpointLoadSource,
+    ) -> Union[S3StorageReader, FileSystemReader]:
+        if source.uses_object_store:
             return S3StorageReader(
-                credential_path=self.config_checkpoint.load_from_object_store.credentials,
+                credential_path=source.object_store.credentials,
                 path=checkpoint_path,
                 enable_gcs_patch_in_boto3=self.config_checkpoint.enable_gcs_patch_in_boto3,
             )
@@ -1090,6 +1275,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
         scheduler: torch.optim.lr_scheduler.LRScheduler,
         grad_scaler: torch.amp.GradScaler,
         iteration: int,
+        epoch: int | None = None,
     ) -> None:
         """Save network weights, optimizer parameters, scheduler parameters to a checkpoint.
 
@@ -1106,7 +1292,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
         if self.callbacks is not None:
             self.callbacks.on_save_checkpoint_start(model, iteration)
 
-        checkpoint_file = f"iter_{iteration:09}"
+        checkpoint_file = f"epoch_{epoch}" if epoch is not None else f"iter_{iteration:09}"
 
         # Use rank-specific key for RNG state to ensure each rank saves its own state
         rng_key = f"rng_state_{dist.get_rank()}"
@@ -1129,7 +1315,7 @@ class DistributedCheckpointer(AbstractCheckpointer):
             self.callbacks.on_save_checkpoint(model, state_dict=to_save_dict)
 
         for k in to_save_dict.keys():
-            output_dirname = os.path.join(self.save_dirname, f"iter_{iteration:09}/{k}")
+            output_dirname = os.path.join(self.save_dirname, checkpoint_file, k)
             to_save_dict[k] = (to_save_dict[k], output_dirname)
 
         if self.async_mode == AsyncMode.ASYNC_WITH_PINNED_MEM:
@@ -1161,3 +1347,9 @@ class DistributedCheckpointer(AbstractCheckpointer):
 
                 self.mp_queue_send.put(Terminate())
                 self.mp.join()
+
+            # Release rank 0's copy of the store socket; the background process owns the fd it
+            # adopted, so this only drops the parent's now-unused reference.
+            if self.background_listen_socket is not None:
+                self.background_listen_socket.close()
+                self.background_listen_socket = None

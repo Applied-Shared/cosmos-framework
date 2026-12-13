@@ -9,18 +9,30 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torch.distributed import ProcessGroup
 
+from cosmos_framework.data.generator.sequence_packing.runtime import (
+    SequencePack,
+    from_all_seq,
+    from_und_gen_splits,
+    get_gen_seq,
+    get_num_real_tokens,
+    get_und_seq,
+    has_pad_segment,
+    set_gen_seq,
+    set_und_seq,
+    zeros_like,
+)
 from cosmos_framework.model.attention import attention as imaginaire_attention
 from cosmos_framework.model.attention.masks import CausalType
-from cosmos_framework.utils import log
 from cosmos_framework.model.generator.mot.attention import (
     AttentionMaskType,
     dispatch_attention,
 )
 
-# Nemotron 3 Dense VL imports
+# dense vision-language backbone imports
 from cosmos_framework.model.generator.reasoner.nemotron_3_dense_vl.configuration_nemotron_3_dense_vl import (
     Nemotron3DenseVLTextConfig,
 )
@@ -30,6 +42,9 @@ from cosmos_framework.model.generator.reasoner.nemotron_3_dense_vl.nemotron_3_de
     Nemotron3DenseVLPreTrainedModel,
     Nemotron3DenseVLRMSNorm,
     apply_rotary_pos_emb_partial,
+)
+from cosmos_framework.model.generator.reasoner.nemotron_3_dense_vl.reasoner_multimodal_utils import (
+    prepare_multimodal_reasoner_inputs as _nemotron_prepare_multimodal_reasoner_inputs,
 )
 
 # Qwen3-VL imports
@@ -51,9 +66,6 @@ from cosmos_framework.model.generator.reasoner.qwen3_vl.qwen3_vl import (
 from cosmos_framework.model.generator.reasoner.qwen3_vl.utils import (
     prepare_multimodal_reasoner_inputs,
 )
-from cosmos_framework.model.generator.reasoner.nemotron_3_dense_vl.reasoner_multimodal_utils import (
-    prepare_multimodal_reasoner_inputs as _nemotron_prepare_multimodal_reasoner_inputs,
-)
 
 # Qwen3-VL-MoE imports
 from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.configuration_qwen3_vl_moe import (
@@ -64,7 +76,6 @@ from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.configuration_qwen3_
 from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import (
     AuxLossFreeLoadBalancingConfig,
     CosineRouterConfig,
-    LBLMetadata,
     Qwen3VLMoePreTrainedModel,
     Qwen3VLMoeTextMLP,
     Qwen3VLMoeTextRMSNorm,
@@ -72,26 +83,57 @@ from cosmos_framework.model.generator.reasoner.qwen3_vl_moe.qwen3_vl_moe import 
     Qwen3VLMoeTextSparseMoeBlock,
     Qwen3VLMoeVisionModel,
 )
-from cosmos_framework.model.generator.utils.memory import KVToStore, MemoryState, MemoryValue
-from cosmos_framework.data.generator.sequence_packing.runtime import (
-    SequencePack,
-    from_all_seq,
-    from_und_gen_splits,
-    get_device_and_dtype,
-    get_gen_seq,
-    get_und_seq,
-    set_gen_seq,
-    set_und_seq,
-    zeros_like,
+from cosmos_framework.model.generator.utils.load_balancing_stats import (
+    LBLConfig,
+    LBLMetadata,
 )
+from cosmos_framework.model.generator.utils.memory import KVToStore, MemoryState, MemoryValue
+from cosmos_framework.model.generator.utils.numerics import native_rms_norm
+from cosmos_framework.utils import log
 
 # Torch optimization settings
 torch._dynamo.config.cache_size_limit = 512
 torch._dynamo.config.accumulated_cache_size_limit = 4096
 
+
+def _pad_packed_tokens_by_sample(
+    tokens: torch.Tensor,  # [N_padded,H,D]
+    lengths: tuple[int, ...],
+    num_real_tokens: int,
+) -> torch.Tensor:  # [B,S_max,H,D]
+    """Restore the batch dimension needed to store packed K/V in the AR cache.
+
+    Attention projects one flat, sample-major token stream, but the cache stores independent
+    ``[B,S,H,D]`` rows.  ``lengths`` are the per-sample token counts of this pathway, taken from
+    the pack's host-side layout (``per_sample_pathway_lengths``), so no device->host sync happens
+    inside the compiled block.  Equal lengths (every AR generation split, and ``B=1``) are a pure
+    view of the real prefix; unequal prompt lengths are copied into a zero-padded tensor whose
+    padding is storage only -- readers must use the real lengths.
+    """
+    if sum(lengths) != num_real_tokens:
+        raise AssertionError(f"Packed token lengths {lengths} sum to {sum(lengths)}, expected {num_real_tokens}")
+    batch_size = len(lengths)
+    if batch_size == 1:
+        # The legacy single-sample path, kept literally: no shape arithmetic on lengths, which are
+        # symbolic under dynamic-shape compilation and may disagree with the (possibly empty)
+        # traced stream (e.g. the und stream of a gen-only frame).
+        return tokens[:num_real_tokens].unsqueeze(0)  # [1,S,H,D]
+    # Traced under torch.compile with symbolic lengths (dynamic shapes): keep to builtins Dynamo
+    # handles on SymInts (no ``max(..., default=)``).
+    max_length = max(lengths) if lengths else 0
+    if all(length == max_length for length in lengths):
+        return tokens[:num_real_tokens].view(batch_size, max_length, *tokens.shape[1:])  # [B,S,H,D]
+    padded = tokens.new_zeros((batch_size, max_length, *tokens.shape[1:]))  # [B,S_max,H,D]
+    offset = 0
+    for sample_idx, length in enumerate(lengths):
+        padded[sample_idx, :length] = tokens[offset : offset + length]  # [S_i,H,D]
+        offset += length
+    return padded
+
+
 # -----------------------------------------------------------------------------
 # Unified MoT (Mixture of Transformers) implementation supporting:
-#   - Qwen3-VL Dense, Qwen3-VL MoE, and Nemotron 3 Dense VL
+#   - Qwen3-VL Dense, Qwen3-VL MoE, and dense vision-language backbone
 #
 # Shared components:
 #   - PackedAttentionMoT (config-driven QK norm and RoPE)
@@ -236,9 +278,13 @@ class _MoTConfigBase(object):
         qk_norm_for_text: bool = True,
         qk_norm_for_diffusion: bool = True,
         include_visual: bool = False,
+        include_gen_pathway: bool = True,
         gen_noisy_gating: bool = False,
         gen_cosine_router_config: CosineRouterConfig | None = None,
         gen_aux_loss_free_load_balancing_config: AuxLossFreeLoadBalancingConfig | None = None,
+        gen_moe_shared_expert: bool = False,
+        gen_moe_shared_expert_intermediate_scale: int = 1,
+        gen_moe_top_k: int | None = None,
         text_config_overrides: Mapping[str, Any] | None = None,
     ) -> None:
         # Defensive copy so downstream materialization can't mutate the
@@ -247,19 +293,30 @@ class _MoTConfigBase(object):
         self.qk_norm_for_text = qk_norm_for_text
         self.qk_norm_for_diffusion = qk_norm_for_diffusion
         self.include_visual = include_visual
+        # Build the MoT generation tower (the ``*_moe_gen`` duplicates).  Reasoner-only
+        # inference disables this; every other caller keeps the default and is unchanged.
+        self.include_gen_pathway = include_gen_pathway
         # Noisy top-k gating on the generation-tower MoE blocks (Shazeer 2017).
         # Gen-tower only; the understanding tower never receives this flag.
         self.gen_noisy_gating = gen_noisy_gating
-        # Cosine router on the generation-tower MoE blocks: token-mean-centered,
-        # L2-normalized input × L2-normalized gate rows, scaled by a learnable
-        # temperature. Gen-tower only; the understanding tower keeps the standard
-        # dot-product router.
+        # Cosine similarity on the generation-tower MoE blocks: optionally
+        # centered, L2-normalized input × L2-normalized gate rows, scaled by a
+        # learnable temperature. Gen-tower only; the understanding tower keeps
+        # the standard dot-product router.
         self.gen_cosine_router_config: CosineRouterConfig = gen_cosine_router_config or CosineRouterConfig()
         # Aux-loss-free load balancing on the gen-tower MoE blocks.
         # Gen-tower only; the understanding tower uses the disabled default.
         self.gen_aux_loss_free_load_balancing_config: AuxLossFreeLoadBalancingConfig = (
             gen_aux_loss_free_load_balancing_config or AuxLossFreeLoadBalancingConfig()
         )
+        # Shared (always-on) expert on the gen-tower MoE blocks (gen-tower only).
+        self.gen_moe_shared_expert = gen_moe_shared_expert
+        # Shared-expert FFN width as a multiple of ``moe_intermediate_size``.
+        self.gen_moe_shared_expert_intermediate_scale = gen_moe_shared_expert_intermediate_scale
+        # Routed experts per token on the gen tower only; ``None`` keeps the
+        # checkpoint's ``num_experts_per_tok``. The und tower always keeps the
+        # pretrained value, so lowering this does not perturb the frozen backbone.
+        self.gen_moe_top_k = gen_moe_top_k
         # Plain attribute (not a property) so the ``create_vlm_config``
         # post-construction ``setattr`` flow can replace the whole
         # mapping in one shot; default to ``{}`` so the merge in
@@ -414,7 +471,7 @@ class Qwen3VLMoeMoTConfig(_MoTConfigBase):
 
 
 class Nemotron3DenseVLMoTConfig(_MoTConfigBase):
-    """MoT wrapper config for the Nemotron 3 Dense VL family.
+    """MoT wrapper config for the dense vision-language backbone family.
 
     Inherits the shared ``config_dict``-storing wrapper, MoT field
     handling, nested-vs-flat ``text_config`` resolution, and
@@ -427,7 +484,7 @@ class Nemotron3DenseVLMoTConfig(_MoTConfigBase):
        alternating ``(attn, MLP)`` blocks (``num_hidden_layers == 56``)
        into MoT's fused decoder layers (28 effective).
 
-    Nemotron 3 Dense VL has no nested ``vision_config`` sub-section in
+    dense vision-language backbone has no nested ``vision_config`` sub-section in
     its JSON, so the inherited ``vision_config`` property is unused —
     callers leave the inherited ``include_visual`` at its default of
     ``False`` and never access the property.
@@ -446,7 +503,7 @@ class Nemotron3DenseVLMoTConfig(_MoTConfigBase):
 
 
 # -----------------------------------------------------------------------------
-# Common layers between Qwen3VL Dense, MoE, and Nemotron 3 Dense VL models
+# Common layers between Qwen3VL Dense, MoE, and dense vision-language backbone models
 # -----------------------------------------------------------------------------
 
 
@@ -465,12 +522,25 @@ def _apply_head_sharded_o_proj(
     return out
 
 
+def _apply_request_rms_norm(norm: nn.Module, value: torch.Tensor, memory_value: MemoryValue | None) -> torch.Tensor:
+    """Preserve only the current Transfer request, without changing shared norm modules."""
+    if (
+        getattr(memory_value, "preserve_transfer_numerics", False)
+        and isinstance(norm, Qwen3VLTextRMSNorm)
+        and torch.compiler.is_compiling()
+        and not norm.training
+        and not torch.is_grad_enabled()
+    ):
+        return native_rms_norm(value, norm.weight, norm.variance_epsilon)
+    return norm(value)
+
+
 class PackedAttentionMoT(nn.Module):
     """
     Dual-pathway packed attention for MoT architectures.
     Implements understanding and generation pathways with separate projections.
 
-    Used for Qwen3VL (Dense), Qwen3VL-MoE, and Nemotron 3 Dense VL variants.
+    Used for Qwen3VL (Dense), Qwen3VL-MoE, and dense vision-language backbone variants.
     QK normalisation and RoPE function are selected via ``layer_types`` and the
     ``qk_norm_for_text`` config attribute (the generation pathway always installs
     QK norm).
@@ -485,9 +555,11 @@ class PackedAttentionMoT(nn.Module):
         qk_norm_for_text: bool,
         qk_norm_for_diffusion: bool,
         use_und_k_norm_for_gen: bool = False,
+        include_gen_pathway: bool = True,
     ):
         super().__init__()
         self.config = config
+        self.include_gen_pathway = include_gen_pathway
         self.layer_idx = layer_idx
         self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
         self.hidden_size = config.hidden_size
@@ -513,13 +585,15 @@ class PackedAttentionMoT(nn.Module):
             self.q_norm = nn.Identity()
             self.k_norm = nn.Identity()
 
-        # Generation pathway QK norm
-        if qk_norm_for_diffusion:
-            self.q_norm_moe_gen = layer_types.rms_norm(self.head_dim, eps=eps)
-            self.k_norm_moe_gen = layer_types.rms_norm(self.head_dim, eps=eps)
-        else:
-            self.q_norm_moe_gen = nn.Identity()
-            self.k_norm_moe_gen = nn.Identity()
+        # Generation pathway QK norm.  Everything below this point belongs to the
+        # generation tower and is skipped wholesale when it is not built.
+        if include_gen_pathway:
+            if qk_norm_for_diffusion:
+                self.q_norm_moe_gen = layer_types.rms_norm(self.head_dim, eps=eps)
+                self.k_norm_moe_gen = layer_types.rms_norm(self.head_dim, eps=eps)
+            else:
+                self.q_norm_moe_gen = nn.Identity()
+                self.k_norm_moe_gen = nn.Identity()
 
         # Cross-attention K norm: normalises und K tokens seen by the generator in the
         # gen→und cross-attention path.  Only needed when the generation pathway has QK
@@ -529,24 +603,26 @@ class PackedAttentionMoT(nn.Module):
         # uncontrolled magnitude and dominates attention over the gen self-attention path.
         # When both pathways share the same QK norm (or neither has one) k_norm_und_for_gen
         # is None and the standard packed K tensor is used for all paths unchanged.
-        if use_und_k_norm_for_gen and qk_norm_for_diffusion and not qk_norm_for_text:
+        # It serves the generation pathway only, so it is None whenever that tower is absent.
+        if include_gen_pathway and use_und_k_norm_for_gen and qk_norm_for_diffusion and not qk_norm_for_text:
             self.k_norm_und_for_gen: nn.Module | None = layer_types.rms_norm(self.head_dim, eps=eps)
         else:
             self.k_norm_und_for_gen = None
 
         # Generation pathway linear projections
-        self.q_proj_moe_gen = nn.Linear(
-            self.hidden_size, self.num_attention_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.k_proj_moe_gen = nn.Linear(
-            self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.v_proj_moe_gen = nn.Linear(
-            self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias
-        )
-        self.o_proj_moe_gen = nn.Linear(
-            self.num_attention_heads * self.head_dim, self.hidden_size, bias=config.attention_bias
-        )
+        if include_gen_pathway:
+            self.q_proj_moe_gen = nn.Linear(
+                self.hidden_size, self.num_attention_heads * self.head_dim, bias=config.attention_bias
+            )
+            self.k_proj_moe_gen = nn.Linear(
+                self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias
+            )
+            self.v_proj_moe_gen = nn.Linear(
+                self.hidden_size, self.num_key_value_heads * self.head_dim, bias=config.attention_bias
+            )
+            self.o_proj_moe_gen = nn.Linear(
+                self.num_attention_heads * self.head_dim, self.hidden_size, bias=config.attention_bias
+            )
 
         self._apply_rotary_pos_emb = layer_types.apply_rotary_pos_emb
         self.dispatch_attention_fn = dispatch_attention
@@ -577,9 +653,60 @@ class PackedAttentionMoT(nn.Module):
         return (
             self.replicated_attention_io_local_head_o_proj
             and memory_value is not None
-            and getattr(memory_value, "frame_idx", 0) > 0
+            and (
+                getattr(memory_value, "post_saturation_static_compile", False)
+                or getattr(memory_value, "frame_idx", 0) > 0
+            )
             and not getattr(memory_value, "for_cuda_graphs", False)
         )
+
+    def _forward_target_only_no_text(
+        self,
+        pack: SequencePack,
+        attention_mask: AttentionMaskType,
+        packed_position_embeddings: tuple[SequencePack, SequencePack],
+        memory_value: MemoryValue,
+    ) -> tuple[SequencePack, None]:
+        """Project and attend only target GEN rows in optimized TF Pass 2."""
+        gen_hidden = get_gen_seq(pack)  # [N_target,hidden_size]
+        q_gen_in = self.q_proj_moe_gen(gen_hidden)  # [N_target,num_heads*head_dim]
+        k_gen_in = self.k_proj_moe_gen(gen_hidden)  # [N_target,num_kv_heads*head_dim]
+        v_gen_in = self.v_proj_moe_gen(gen_hidden)  # [N_target,num_kv_heads*head_dim]
+        q_gen = q_gen_in.view(-1, self.num_attention_heads, self.head_dim)  # [N_target,num_heads,head_dim]
+        k_gen = k_gen_in.view(-1, self.num_key_value_heads, self.head_dim)  # [N_target,num_kv_heads,head_dim]
+        v_gen = v_gen_in.view(-1, self.num_key_value_heads, self.head_dim)  # [N_target,num_kv_heads,head_dim]
+        if torch.compiler.is_compiling():
+            for head_split in (q_gen, k_gen, v_gen):
+                torch._dynamo.mark_static(head_split, 1)
+        q_gen = _apply_request_rms_norm(self.q_norm_moe_gen, q_gen, memory_value)  # [N_target,num_heads,head_dim]
+        k_gen = _apply_request_rms_norm(self.k_norm_moe_gen, k_gen, memory_value)  # [N_target,num_kv_heads,head_dim]
+        packed_cos, packed_sin = packed_position_embeddings
+        q_gen_, k_gen_ = self._apply_rotary_pos_emb(
+            q_gen,
+            k_gen,
+            get_gen_seq(packed_cos),
+            get_gen_seq(packed_sin),
+            unsqueeze_dim=1,
+        )  # q_gen_: [N_target,num_heads,head_dim], k_gen_: [N_target,num_kv_heads,head_dim]
+        empty_q_und = q_gen_.new_empty((0, self.num_attention_heads, self.head_dim))  # [0,num_heads,head_dim]
+        empty_kv_und = k_gen_.new_empty((0, self.num_key_value_heads, self.head_dim))  # [0,num_kv_heads,head_dim]
+        packed_query_states = from_und_gen_splits(empty_q_und, q_gen_, pack)
+        packed_key_states = from_und_gen_splits(empty_kv_und, k_gen_, pack)
+        packed_value_states = from_und_gen_splits(empty_kv_und, v_gen, pack)
+        packed_attn_output, kv_to_store = self.dispatch_attention_fn(
+            packed_query_states,
+            packed_key_states,
+            packed_value_states,
+            attention_mask,
+            natten_metadata=None,
+            memory_value=memory_value,
+            packed_key_states_normalized=None,
+        )
+        if kv_to_store is not None:
+            raise ValueError("Target-only teacher-forcing attention must not return K/V to store.")
+        gen_seq = self.o_proj_moe_gen(get_gen_seq(packed_attn_output))  # [N_target,hidden_size]
+        empty_und = gen_seq.new_empty((0, self.hidden_size))  # [0,hidden_size]
+        return from_und_gen_splits(empty_und, gen_seq, pack), None
 
     def forward(
         self,
@@ -609,46 +736,93 @@ class PackedAttentionMoT(nn.Module):
             memory_value: Optional read-only tensor container for memory-augmented attention.
         """
 
-        q_und_in = self.q_proj(get_und_seq(pack))  # [N_und,num_heads*head_dim]
-        q_gen_in = self.q_proj_moe_gen(get_gen_seq(pack))  # [N_gen,num_heads*head_dim]
+        if memory_value is not None and bool(getattr(memory_value, "target_only_no_text", False)):
+            if natten_metadata is not None:
+                raise ValueError("Target-only teacher forcing does not support context-parallel NATTEN metadata.")
+            return self._forward_target_only_no_text(
+                pack,
+                attention_mask,
+                packed_position_embeddings,
+                memory_value,
+            )
 
-        k_und_in = self.k_proj(get_und_seq(pack))  # [N_und,num_kv_heads*head_dim]
-        k_gen_in = self.k_proj_moe_gen(get_gen_seq(pack))  # [N_gen,num_kv_heads*head_dim]
+        und, gen = get_und_seq(pack), get_gen_seq(pack)
+        skip_gen = getattr(memory_value, "und_only", False)
+        skip_und = getattr(memory_value, "frame_idx", 0) > 0 and und.shape[0] == 0
+        text_cache = getattr(memory_value, "text_cache", None)
+        projected_text = text_cache.projected if text_cache is not None else None
+        cached_text = projected_text is not None
 
-        v_und_in = self.v_proj(get_und_seq(pack))  # [N_und,num_kv_heads*head_dim]
-        v_gen_in = self.v_proj_moe_gen(get_gen_seq(pack))  # [N_gen,num_kv_heads*head_dim]
+        if skip_und:
+            q_und = gen.new_empty((0, self.num_attention_heads, self.head_dim))
+            k_und = gen.new_empty((0, self.num_key_value_heads, self.head_dim))
+            v_und = gen.new_empty((0, self.num_key_value_heads, self.head_dim))
+        elif projected_text is not None:
+            q_und, k_und, v_und = projected_text
+        else:
+            q_und = self.q_proj(und).view(-1, self.num_attention_heads, self.head_dim)
+            k_und = self.k_proj(und).view(-1, self.num_key_value_heads, self.head_dim)
+            v_und = self.v_proj(und).view(-1, self.num_key_value_heads, self.head_dim)
 
-        q_und = q_und_in.view(-1, self.num_attention_heads, self.head_dim)  # [N_und,num_heads,head_dim]
-        k_und = k_und_in.view(-1, self.num_key_value_heads, self.head_dim)  # [N_und,num_kv_heads,head_dim]
-        v_und = v_und_in.view(-1, self.num_key_value_heads, self.head_dim)  # [N_und,num_kv_heads,head_dim]
+        if skip_gen:
+            q_gen = und.new_empty((0, self.num_attention_heads, self.head_dim))
+            k_gen = und.new_empty((0, self.num_key_value_heads, self.head_dim))
+            v_gen = und.new_empty((0, self.num_key_value_heads, self.head_dim))
+        else:
+            q_gen = self.q_proj_moe_gen(gen).view(-1, self.num_attention_heads, self.head_dim)
+            k_gen = self.k_proj_moe_gen(gen).view(-1, self.num_key_value_heads, self.head_dim)
+            v_gen = self.v_proj_moe_gen(gen).view(-1, self.num_key_value_heads, self.head_dim)
 
-        q_gen = q_gen_in.view(-1, self.num_attention_heads, self.head_dim)  # [N_gen,num_heads,head_dim]
-        k_gen = k_gen_in.view(-1, self.num_key_value_heads, self.head_dim)  # [N_gen,num_kv_heads,head_dim]
-        v_gen = v_gen_in.view(-1, self.num_key_value_heads, self.head_dim)  # [N_gen,num_kv_heads,head_dim]
+        # The sequence length is the only size that varies between steps, but Dynamo lifts the int
+        # attributes of a module into SymInts, so the head counts reach the views above as symbols.
+        # That breaks FlexAttention's Inductor lowering, which tests the Q:KV head ratio for a power
+        # of two with ``ratio & (ratio - 1)`` and raises a TypeError on a symbolic ratio, and it
+        # leaves the head count inside every index expression downstream instead of folding it away.
+        # Specialise here, where the size is still a bare symbol: after the CP all-to-all it is
+        # ``FloorDiv(head, cp_world_size)``, and marking a compound expression only guards its value
+        # instead of folding the symbol away.
+        if torch.compiler.is_compiling():
+            for head_split in (q_und, k_und, v_und, q_gen, k_gen, v_gen):
+                torch._dynamo.mark_static(head_split, 1)
 
-        q_und = self.q_norm(q_und)  # [N_und,num_heads,head_dim]
-        k_und = self.k_norm(k_und)  # [N_und,num_kv_heads,head_dim]
+        if not cached_text and not skip_und:
+            q_und = _apply_request_rms_norm(self.q_norm, q_und, memory_value)  # [N_und,num_heads,head_dim]
+            k_und = _apply_request_rms_norm(self.k_norm, k_und, memory_value)  # [N_und,num_kv_heads,head_dim]
 
-        q_gen = self.q_norm_moe_gen(q_gen)  # [N_gen,num_heads,head_dim]
-        k_gen = self.k_norm_moe_gen(k_gen)  # [N_gen,num_kv_heads,head_dim]
+        if not skip_gen:
+            q_gen = _apply_request_rms_norm(self.q_norm_moe_gen, q_gen, memory_value)  # [N_gen,num_heads,head_dim]
+            k_gen = _apply_request_rms_norm(self.k_norm_moe_gen, k_gen, memory_value)  # [N_gen,num_kv_heads,head_dim]
 
         packed_cos = packed_position_embeddings[0]
         packed_sin = packed_position_embeddings[1]
 
-        q_und_, k_und_ = self._apply_rotary_pos_emb(
-            q_und,
-            k_und,
-            get_und_seq(packed_cos),
-            get_und_seq(packed_sin),
-            unsqueeze_dim=1,
-        )  # q_und_: [N_und,num_heads,head_dim], k_und_: [N_und,num_kv_heads,head_dim]
-        q_gen_, k_gen_ = self._apply_rotary_pos_emb(
-            q_gen,
-            k_gen,
-            get_gen_seq(packed_cos),
-            get_gen_seq(packed_sin),
-            unsqueeze_dim=1,
-        )  # q_gen_: [N_gen,num_heads,head_dim], k_gen_: [N_gen,num_kv_heads,head_dim]
+        if cached_text:
+            q_und_, k_und_ = q_und, k_und  # each [N_und,H,D], already post-RoPE
+        else:
+            q_und_, k_und_ = self._apply_rotary_pos_emb(
+                q_und,
+                k_und,
+                get_und_seq(packed_cos),
+                get_und_seq(packed_sin),
+                unsqueeze_dim=1,
+            )  # q_und_: [N_und,num_heads,head_dim], k_und_: [N_und,num_kv_heads,head_dim]
+            if text_cache is not None:
+                text_cache.projected = (q_und_, k_und_, v_und)
+        maskless_plan = getattr(attention_mask, "multiview_maskless", None)
+        defer_gen_rope = maskless_plan is not None and maskless_plan.mrope_cos is not None
+        if defer_gen_rope:
+            # Exact cross-view RigRoPE needs raw Q/K. The decomposed attention applies
+            # pretrained mRoPE only to same-view/caption branches and direct RigRoPE only
+            # to cross-view Q/K.
+            q_gen_, k_gen_ = q_gen, k_gen
+        else:
+            q_gen_, k_gen_ = self._apply_rotary_pos_emb(
+                q_gen,
+                k_gen,
+                get_gen_seq(packed_cos),
+                get_gen_seq(packed_sin),
+                unsqueeze_dim=1,
+            )  # q_gen_: [N_gen,num_heads,head_dim], k_gen_: [N_gen,num_kv_heads,head_dim]
 
         packed_query_states_ = from_und_gen_splits(q_und_, q_gen_, pack)  # [N_und+N_gen,num_heads,head_dim]
         packed_key_states_ = from_und_gen_splits(k_und_, k_gen_, pack)  # [N_und+N_gen,num_kv_heads,head_dim]
@@ -659,14 +833,20 @@ class PackedAttentionMoT(nn.Module):
         # qk_norm_for_text=False, i.e. the Nemotron-3 config).  The raw k_und_ is kept
         # in packed_key_states_ for the reasoner's own causal self-attention.
         if self.k_norm_und_for_gen is not None:
-            k_und_normalized = self.k_norm_und_for_gen(k_und)  # RMSNorm before RoPE
-            _, k_und_for_gen_ = self._apply_rotary_pos_emb(
-                q_und_,  # dummy q — already RoPE-applied, output discarded; only k is used
-                k_und_normalized,
-                get_und_seq(packed_cos),
-                get_und_seq(packed_sin),
-                unsqueeze_dim=1,
-            )  # k_und_for_gen_: [N_und,num_kv_heads,head_dim]
+            if cached_text:
+                assert text_cache is not None and text_cache.projected_normalized_k is not None
+                k_und_for_gen_ = text_cache.projected_normalized_k  # [N_und,num_kv_heads,head_dim]
+            else:
+                k_und_normalized = self.k_norm_und_for_gen(k_und)  # [N_und,num_kv_heads,head_dim], RMSNorm before RoPE
+                _, k_und_for_gen_ = self._apply_rotary_pos_emb(
+                    q_und_,  # dummy q — already RoPE-applied, output discarded; only k is used
+                    k_und_normalized,
+                    get_und_seq(packed_cos),
+                    get_und_seq(packed_sin),
+                    unsqueeze_dim=1,
+                )  # k_und_for_gen_: [N_und,num_kv_heads,head_dim]
+                if text_cache is not None:
+                    text_cache.projected_normalized_k = k_und_for_gen_
             packed_key_states_normalized_: SequencePack | None = from_und_gen_splits(k_und_for_gen_, k_gen_, pack)
         else:
             packed_key_states_normalized_ = None
@@ -689,19 +869,39 @@ class PackedAttentionMoT(nn.Module):
         # Gradient detach is NOT done here; each MemoryState.write_for_layer()
         # decides its own gradient policy (e.g. detach for truncated BPTT,
         # keep gradients for teacher forcing).
-        if memory_value is not None and kv_to_store is None:
+        if (
+            memory_value is not None
+            and kv_to_store is None
+            and not bool(getattr(memory_value, "target_only_no_text", False))
+        ):
             und_len = pack["_num_causal_tokens"]
-            gen_len = pack["_num_full_tokens"]
+            gen_len = 0 if skip_gen else pack["_num_full_tokens"]
             # When und K-norm is active, AR frame 1+ gen→und cross-attention uses
             # the normalised K, so cache k_und_for_gen_ (RMSNorm+RoPE applied) instead
             # of raw k_und_.  Without the norm, k_und_for_gen_ is not defined, so
             # fall back to k_und_.
             k_und_to_store = k_und_for_gen_ if self.k_norm_und_for_gen is not None else k_und_
+            # Undo sample packing before cache writes: batch row i must keep sample i's history
+            # across AR steps.  One construction for every batch size and no device->host sync
+            # inside the compiled block: AR packs give every sample the same generation split, so
+            # the gen rows are a view of the real prefix (B=1 included); prompt lengths come from
+            # the memory state, which read them on the host at frame 0.  Unequal prompts are
+            # zero-padded and ARMemoryState excludes the padding on reads.
+            memory_batch_size = int(getattr(memory_value, "batch_size", 1))
+            if gen_len % memory_batch_size:
+                raise AssertionError(f"{gen_len} generation tokens do not split evenly over {memory_batch_size} rows")
+            gen_lengths = (gen_len // memory_batch_size,) * memory_batch_size
+            if und_len == 0:
+                und_lengths = (0,) * memory_batch_size
+            elif memory_batch_size == 1:
+                und_lengths = (und_len,)
+            else:
+                und_lengths = tuple(memory_value.und_lens)
             kv_to_store = (
-                k_gen_[:gen_len].unsqueeze(0),
-                v_gen[:gen_len].unsqueeze(0),
-                k_und_to_store[:und_len].unsqueeze(0),
-                v_und[:und_len].unsqueeze(0),
+                _pad_packed_tokens_by_sample(k_gen_, gen_lengths, gen_len),  # [B,S_gen,H,D]
+                _pad_packed_tokens_by_sample(v_gen, gen_lengths, gen_len),  # [B,S_gen,H,D]
+                _pad_packed_tokens_by_sample(k_und_to_store, und_lengths, und_len),  # [B,S_und_max,H,D]
+                _pad_packed_tokens_by_sample(v_und, und_lengths, und_len),  # [B,S_und_max,H,D]
             )
 
         # Attention compute is local-head under both sequence-sharded and
@@ -735,8 +935,22 @@ class PackedAttentionMoT(nn.Module):
                 cp_group,
             )  # [N_gen,hidden_size]
         else:
-            und_seq = self.o_proj(get_und_seq(packed_attn_output))  # [N_und,hidden_size]
-            gen_seq = self.o_proj_moe_gen(get_gen_seq(packed_attn_output))  # [N_gen,hidden_size]
+            if cached_text:
+                assert text_cache is not None and text_cache.hidden_output is not None
+                # The layer restores its cached final caption output; this value
+                # only keeps the existing packed geometry during media execution.
+                und_seq = text_cache.hidden_output  # [N_und,hidden_size]
+            else:
+                und_seq = (
+                    get_gen_seq(pack).new_empty((0, self.hidden_size))
+                    if skip_und
+                    else self.o_proj(get_und_seq(packed_attn_output))
+                )  # [N_und,hidden_size]
+            gen_seq = (
+                get_und_seq(pack).new_empty((0, self.hidden_size))
+                if skip_gen
+                else self.o_proj_moe_gen(get_gen_seq(packed_attn_output))
+            )  # [N_gen,hidden_size]
         return from_und_gen_splits(und_seq, gen_seq, pack), kv_to_store  # [N_und+N_gen,hidden_size]
 
     def reasoner_forward(
@@ -823,6 +1037,11 @@ def _impl_init(
     gen_noisy_gating: bool = False,
     gen_cosine_router_config: CosineRouterConfig | None = None,
     gen_aux_loss_free_load_balancing_config: AuxLossFreeLoadBalancingConfig | None = None,
+    lbl_config: LBLConfig | None = None,
+    gen_moe_shared_expert: bool = False,
+    gen_moe_shared_expert_intermediate_scale: int = 1,
+    gen_moe_top_k: int | None = None,
+    include_gen_pathway: bool = True,
 ) -> None:
     """Shared ``__init__`` body for the three MoT text-model variants.
 
@@ -832,6 +1051,9 @@ def _impl_init(
     """
     self.padding_idx = getattr(config, "pad_token_id", None)
     self.vocab_size = config.vocab_size
+    # Read back by ``_impl_forward``'s guard: the joint generation forward cannot
+    # run on a model built without the generation tower.
+    self.include_gen_pathway = include_gen_pathway
 
     self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, self.padding_idx)
 
@@ -848,13 +1070,19 @@ def _impl_init(
                 gen_noisy_gating=gen_noisy_gating,
                 gen_cosine_router_config=gen_cosine_router_config,
                 gen_aux_loss_free_load_balancing_config=gen_aux_loss_free_load_balancing_config,
+                lbl_config=lbl_config,
+                gen_moe_shared_expert=gen_moe_shared_expert,
+                gen_moe_shared_expert_intermediate_scale=gen_moe_shared_expert_intermediate_scale,
+                gen_moe_top_k=gen_moe_top_k,
+                include_gen_pathway=include_gen_pathway,
             )
         )
 
     # Reasoner-pathway final norm.
     self.norm = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
-    # Generation-pathway final norm (parallel to ``self.norm``).
-    self.norm_moe_gen = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
+    if include_gen_pathway:
+        # Generation-pathway final norm (parallel to ``self.norm``).
+        self.norm_moe_gen = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
 
     # Rotary embedding (text-only optimized)
     self.rotary_emb = layer_types.rotary_embedding(config)
@@ -864,24 +1092,51 @@ def _impl_init(
     self.post_init()
 
 
-def _impl_init_taylorseer(self, cache_dic=None, current=None):
-    """Initialize TaylorSeer acceleration attributes.
+def _stack_lbl_metadata(
+    lbl_metadata_all: dict[str, list[LBLMetadata]],
+) -> dict[str, LBLMetadata]:
+    """Stack per-layer load-balancing metadata for each MoT pathway."""
+    final_lbl_metadata: dict[str, LBLMetadata] = {}
+    for pathway, lbl_metadata_list in lbl_metadata_all.items():
+        if not lbl_metadata_list:
+            continue
 
-    Shared implementation for ``init_taylorseer`` on
-    ``Qwen3VLTextModel``, ``Qwen3VLMoeTextModel``, and
-    ``Nemotron3DenseVLTextModel``.
-    """
-    self.cache_dic = cache_dic or {}
-    self.current = current or {
-        "step": 0,
-        "type": "full",
-        "stream": "layers_stream",
-        "layer": 0,
-        "module": "total",
-        "activated_steps": [0],
-    }
-    # Enable TaylorSeer flag
-    self.enable_taylorseer = True
+        num_tokens_per_expert = torch.stack(
+            [lbl_metadata.num_tokens_per_expert for lbl_metadata in lbl_metadata_list]
+        )  # [num_layers,num_experts]
+        num_tokens = torch.stack([lbl_metadata.num_tokens for lbl_metadata in lbl_metadata_list])  # [num_layers,1]
+        mean_router_prob_per_expert = torch.stack(
+            [lbl_metadata.mean_router_prob_per_expert for lbl_metadata in lbl_metadata_list]
+        )  # [num_layers,num_experts]
+        top_k = torch.stack([lbl_metadata.top_k for lbl_metadata in lbl_metadata_list])  # [num_layers,1]
+
+        sample_num_tokens_per_expert = None
+        sample_num_tokens = None
+        sample_router_prob_sum_per_expert = None
+        if lbl_metadata_list[0].sample_num_tokens_per_expert is not None:
+            assert all(metadata.sample_num_tokens_per_expert is not None for metadata in lbl_metadata_list)
+            assert all(metadata.sample_num_tokens is not None for metadata in lbl_metadata_list)
+            assert all(metadata.sample_router_prob_sum_per_expert is not None for metadata in lbl_metadata_list)
+            sample_num_tokens_per_expert = torch.stack(
+                [metadata.sample_num_tokens_per_expert for metadata in lbl_metadata_list]
+            )  # [num_layers,num_samples,num_experts]
+            sample_num_tokens = torch.stack(
+                [metadata.sample_num_tokens for metadata in lbl_metadata_list]
+            )  # [num_layers,num_samples,1]
+            sample_router_prob_sum_per_expert = torch.stack(
+                [metadata.sample_router_prob_sum_per_expert for metadata in lbl_metadata_list]
+            )  # [num_layers,num_samples,num_experts]
+
+        final_lbl_metadata[pathway] = LBLMetadata(
+            num_tokens_per_expert=num_tokens_per_expert,
+            num_tokens=num_tokens,
+            mean_router_prob_per_expert=mean_router_prob_per_expert,
+            top_k=top_k,
+            sample_num_tokens_per_expert=sample_num_tokens_per_expert,
+            sample_num_tokens=sample_num_tokens,
+            sample_router_prob_sum_per_expert=sample_router_prob_sum_per_expert,
+        )
+    return final_lbl_metadata
 
 
 def _impl_forward(
@@ -892,7 +1147,7 @@ def _impl_forward(
     natten_metadata_list: list | None = None,
     memory: MemoryState | None = None,
 ) -> tuple[SequencePack, dict[str, LBLMetadata]]:
-    """Shared training forward pass for the three MoT text models.
+    """Shared forward pass for the three MoT text models.
 
     Used by ``Qwen3VLTextModel``, ``Qwen3VLMoeTextModel``, and
     ``Nemotron3DenseVLTextModel``.
@@ -907,12 +1162,25 @@ def _impl_forward(
             forward passes.
     """
 
+    # The joint forward drives both towers, so it cannot run on a model built
+    # without the generation pathway.  Reasoner-only decoding goes through
+    # ``_impl_reasoner_forward`` instead and is unaffected.
+    assert getattr(self, "include_gen_pathway", True), (
+        "The joint generation forward requires the MoT generation pathway, but this model was "
+        "built with include_gen_pathway=False (reasoner-only). Drop the "
+        "model.config.vlm_config.model_instance.config.include_gen_pathway=false override."
+    )
+
     # Create position embeddings (Qwen3 style) - squeeze once at model level
     # tensor below is only used for its dtype and device
-    device, dtype = get_device_and_dtype(pack)
-    _meta_tensor = torch.tensor([], dtype=dtype, device=device)
+    _meta_tensor = get_gen_seq(pack)  # [S_gen,D]
+    device = _meta_tensor.device
+    if memory is not None:
+        memory.init(pack, device)
+
     cos, sin = self.rotary_emb(
-        _meta_tensor, position_ids=position_ids.unsqueeze(0) if position_ids.ndim == 1 else position_ids.unsqueeze(1)
+        _meta_tensor,
+        position_ids=position_ids.unsqueeze(0) if position_ids.ndim == 1 else position_ids.unsqueeze(1),
     )  # if ndim == 2, the mrope position_ids is (3, seq_len); inject the batch dim in the
     # middle to get (3, 1, seq_len) so the rotary_emb's mrope branch broadcasts correctly.
     # In both branches Qwen3VLTextRotaryEmbedding.apply_interleaved_mrope collapses the
@@ -923,17 +1191,12 @@ def _impl_forward(
         from_all_seq(cos, pack),
         from_all_seq(sin, pack),
     )
-
     # Tracking the load balancing loss across all layers. For dense models, lbl_metadata_all
     # will be a dictionary with empty lists for each pathway. For MoE models, the lists
     # for each pathway will be populated with the load balancing loss metadata for each layer.
-    lbl_metadata_all = dict(und=[], gen=[])
+    lbl_metadata_all: dict[str, list[LBLMetadata]] = dict(und=[], gen=[])
 
     hidden_states = pack
-
-    # --- MemoryState: per-step init (outside compile) ---
-    if memory is not None:
-        memory.init(hidden_states, device)
 
     # Derive gen_only once (outside compile) if using MemoryState
     memory_gen_only = memory.is_gen_only() if memory is not None else False
@@ -941,6 +1204,10 @@ def _impl_forward(
     for i, decoder_layer in enumerate(self.layers):
         # MemoryState: produce read-only MemoryValue for this layer (outside compile)
         memory_value = memory.read_for_layer(i) if memory is not None else None
+        text_cache_layers = getattr(attention_mask, "ar_text_cache_layers", None)
+        if text_cache_layers is not None:
+            assert memory_value is not None
+            memory_value.text_cache = text_cache_layers[i]
 
         hidden_states, lbl_metadata_dict, kv_to_store = decoder_layer(
             hidden_states,
@@ -958,24 +1225,8 @@ def _impl_forward(
         for pathway, lbl_metadata in lbl_metadata_dict.items():
             lbl_metadata_all[pathway].append(lbl_metadata)
 
-    # Compute the load balancing loss across all layers. For dense models, final_lbl_metadata
-    # will be an empty dictionary. For MoE models, it will be a dictionary with the stacked
-    # load balancing loss metadata for each pathway.
-    final_lbl_metadata: dict[str, LBLMetadata] = dict()
-    for pathway, lbl_metadata_list in lbl_metadata_all.items():
-        if len(lbl_metadata_list) > 0:
-            num_tokens_per_expert = torch.stack(
-                [lbl_metadata.num_tokens_per_expert for lbl_metadata in lbl_metadata_list]
-            )  # [num_layers,num_experts]
-            num_tokens = torch.stack([lbl_metadata.num_tokens for lbl_metadata in lbl_metadata_list])  # [num_layers]
-            mean_router_prob_per_expert = torch.stack(
-                [lbl_metadata.mean_router_prob_per_expert for lbl_metadata in lbl_metadata_list]
-            )  # [num_layers,num_experts]
-            final_lbl_metadata[pathway] = LBLMetadata(
-                num_tokens_per_expert=num_tokens_per_expert,
-                num_tokens=num_tokens,
-                mean_router_prob_per_expert=mean_router_prob_per_expert,
-            )
+    # Dense models produce no metadata. MoE models produce one stacked entry per pathway.
+    final_lbl_metadata = _stack_lbl_metadata(lbl_metadata_all)
 
     hidden_states_out = zeros_like(hidden_states)
     set_und_seq(hidden_states_out, self.norm(get_und_seq(hidden_states)))  # [N_und,hidden_size]
@@ -986,7 +1237,10 @@ def _impl_forward(
 
 def _run_mlp(
     mlp: torch.nn.Module,
-    input: torch.Tensor,
+    input: torch.Tensor,  # [N,hidden_size]
+    token_mask: torch.Tensor | None,  # [N]
+    sample_ids: torch.Tensor | None = None,  # [N]
+    num_samples: int | None = None,
 ) -> tuple[torch.Tensor, LBLMetadata | None]:
     """Run an MLP block and normalize the return shape across dense / MoE.
 
@@ -996,16 +1250,94 @@ def _run_mlp(
     helper unifies both into a single ``(output, lbl_metadata_or_None)`` shape
     so the decoder layers and the reasoner-tower forward don't need to branch
     on the MLP type.
+
+    ``token_mask`` marks which rows of ``input`` are real tokens rather than trailing
+    padding. Only the MoE block has routing statistics for padding to distort; a dense
+    MLP is row-wise, so it takes the padded rows as they come.
     """
+    if sample_ids is not None:
+        # torch._check rather than a bare assert: this runs inside the compiled decoder layer, and
+        # ``sample_ids`` (``_causal_sample_ids`` / ``_full_only_sample_ids``) and the stream
+        # ``input`` came from are marked unbacked separately by
+        # ``parallelize_unified_mot._mark_pack_unbacked``, so they carry two different symbols and
+        # comparing them has no answer Dynamo can reach. They are one id per token by
+        # construction, which is what this states -- and stating it keeps the check as a runtime
+        # assert rather than dropping it.
+        torch._check(sample_ids.shape[0] == input.shape[0])
     if isinstance(mlp, Qwen3VLMoeTextSparseMoeBlock):
         (
             output_tensor,
             lbl_metadata,
-        ) = mlp(input)
+        ) = mlp(
+            input,
+            token_mask=token_mask,
+            sample_ids=sample_ids,
+            num_samples=num_samples,
+        )
     else:
+        if token_mask is not None:
+            # A dense MLP has no statistics to protect, but zeroing the padding rows still keeps a
+            # non-finite value left there by an upstream masked attention out of its weight
+            # gradients, which the rows would otherwise reach now that they are no longer sliced off.
+            input = torch.where(token_mask.unsqueeze(1), input, input.new_zeros(()))
         output_tensor = mlp(input)
         lbl_metadata = None
     return output_tensor, lbl_metadata
+
+
+def _get_local_sample_ids(pack: SequencePack, pathway: str) -> tuple[torch.Tensor, int]:
+    """Return per-token sample IDs and the LBL bucket count for a packed pathway.
+
+    The count comes from the pad-segment offsets rather than the plain ``sample_offsets``, and is
+    therefore one *more* than the number of real samples: it counts the padded layout's segments,
+    the ``N`` real ones plus the trailing pad segment. Both are read for their length only -- the
+    offset values describe the unsharded stream and are stale on a context-parallel local shard
+    (which is why :func:`get_causal_seq` refuses them there), but the segment count they
+    encode is the same on every rank.
+
+    That extra bucket is what keeps this compile-friendly. ``compute_sample_lbl_stats`` sizes
+    tensors by this count, and ``sample_offsets.shape[0] - 1`` is 1 for a pack holding a single
+    sample -- a size-1 dim, which PyTorch always specializes to a constant, in turn pinning
+    ``sample_offsets.shape[0]`` itself to 2 and breaking the "never specialize" contract that
+    ``parallelize_unified_mot._mark_pack_unbacked`` marks these tensors under. Reading the
+    pad-segment length instead makes the count ``N + 1``, which is never 0 or 1, so nothing
+    downstream specializes and the block compiles once for every pack shape.
+
+    The extra bucket stays empty and costs nothing: padding tokens carry sample id ``N`` from the
+    packer, but ``Qwen3VLMoeTextSparseMoeBlock.forward`` re-routes every masked row to bucket
+    ``num_samples`` (= ``N + 1``), which ``compute_sample_lbl_stats`` discards as its sentinel. So
+    bucket ``N`` receives no tokens, and ``compute_load_balancing_loss`` drops it through the
+    ``valid_samples = sample_num_tokens > 0`` mask it already applies to zero-token CP shards.
+
+    Asserted rather than silently falling back to ``sample_offsets``: the fallback would restore
+    the specialization above on exactly the packs that took it, and a fallback branch keyed on a
+    pack field is itself a recompile source. Every config that enables sample LBL today packs one
+    causal and one full split per sample, which is what makes the pad segment present (see
+    ``sequence_pack_from_packed_sequence``); a layout that breaks that pairing has to decide what
+    its LBL buckets mean before it can run this loss.
+    """
+    assert pathway in ("und", "gen")
+    sample_ids_key = "_causal_sample_ids" if pathway == "und" else "_full_only_sample_ids"
+    sample_ids = pack[sample_ids_key]  # [N_pathway]
+    if not has_pad_segment(pack):
+        raise ValueError(
+            "Sample LBL needs the pack's pad segment, which only exists when every sample "
+            "contributes both a causal and a full split. This pack carries none, so it cannot be one "
+            "of the two-way layouts sample LBL is defined for."
+        )
+    num_samples = pack["sample_offsets"].shape[0] - 1  # N real samples + 1 pad segment
+    return sample_ids, num_samples
+
+
+def _real_token_mask(num_rows: int, num_real_tokens: int, device: torch.device) -> torch.Tensor:
+    """Which of a stream's ``num_rows`` rows hold real tokens rather than trailing padding.
+
+    A mask keeps every downstream shape independent of the count. Slicing the stream by the
+    count instead makes the MLP input's length data dependent, so ``torch.compile`` guards on
+    it and recompiles the layer whenever context-parallel sharding lands a different amount
+    of padding on a rank.
+    """
+    return torch.arange(num_rows, device=device) < num_real_tokens
 
 
 class MoTDecoderLayer(nn.Module):
@@ -1028,9 +1360,15 @@ class MoTDecoderLayer(nn.Module):
         gen_noisy_gating: bool = False,
         gen_cosine_router_config: CosineRouterConfig | None = None,
         gen_aux_loss_free_load_balancing_config: AuxLossFreeLoadBalancingConfig | None = None,
+        lbl_config: LBLConfig | None = None,
+        gen_moe_shared_expert: bool = False,
+        gen_moe_shared_expert_intermediate_scale: int = 1,
+        gen_moe_top_k: int | None = None,
+        include_gen_pathway: bool = True,
     ) -> None:
         super().__init__()
         self.hidden_size = config.hidden_size
+        self.include_gen_pathway = include_gen_pathway
         self.self_attn = PackedAttentionMoT(
             config,
             layer_types=layer_types,
@@ -1038,6 +1376,7 @@ class MoTDecoderLayer(nn.Module):
             qk_norm_for_text=qk_norm_for_text,
             qk_norm_for_diffusion=qk_norm_for_diffusion,
             use_und_k_norm_for_gen=use_und_k_norm_for_gen,
+            include_gen_pathway=include_gen_pathway,
         )
 
         if (
@@ -1046,22 +1385,43 @@ class MoTDecoderLayer(nn.Module):
             and (config.num_experts > 0 and (layer_idx + 1) % config.decoder_sparse_step == 0)
         ):
             self.mlp = Qwen3VLMoeTextSparseMoeBlock(config)
-            # Noisy gating, the cosine router, and aux-loss-free load balancing
-            # are gen-tower only.
-            self.mlp_moe_gen = Qwen3VLMoeTextSparseMoeBlock(
-                config,
-                noisy_gating=gen_noisy_gating,
-                cosine_router_config=gen_cosine_router_config,
-                aux_loss_free_load_balancing_config=gen_aux_loss_free_load_balancing_config,
-            )
+            if include_gen_pathway:
+                # Noisy gating, the cosine router, aux-loss-free load balancing,
+                # the shared expert, and the top-k override are gen-tower only.
+                self.mlp_moe_gen = Qwen3VLMoeTextSparseMoeBlock(
+                    config,
+                    noisy_gating=gen_noisy_gating,
+                    cosine_router_config=gen_cosine_router_config,
+                    aux_loss_free_load_balancing_config=gen_aux_loss_free_load_balancing_config,
+                    enable_shared_expert=gen_moe_shared_expert,
+                    shared_expert_intermediate_scale=gen_moe_shared_expert_intermediate_scale,
+                    top_k=gen_moe_top_k,
+                )
         else:
             self.mlp = layer_types.mlp(config)
-            self.mlp_moe_gen = layer_types.mlp(config)
+            if include_gen_pathway:
+                self.mlp_moe_gen = layer_types.mlp(config)
 
+        # Each ``*_moe_gen`` norm stays registered next to its und counterpart so the
+        # module (and therefore state-dict) order is byte-for-byte the previous one
+        # whenever the generation pathway is built.
         self.input_layernorm = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
-        self.input_layernorm_moe_gen = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
+        if include_gen_pathway:
+            self.input_layernorm_moe_gen = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm_moe_gen = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
+        if include_gen_pathway:
+            self.post_attention_layernorm_moe_gen = layer_types.rms_norm(config.hidden_size, eps=config.rms_norm_eps)
+        self.lbl_config: LBLConfig = lbl_config or LBLConfig()
+
+        # Resolve the two sample-LBL predicates here rather than in ``forward``. When sample LBL is
+        # on, ``omni_mot_model`` passes ``self.config.lbl`` straight through, which is an OmegaConf
+        # ``DictConfig`` rather than an ``LBLConfig`` -- and ``forward`` is both compiled and
+        # activation-checkpointed. Dynamo traces into ``DictConfig.__getattr__``, whose internals
+        # raise, and OmegaConf's error formatter then reaches ``re.Pattern.sub`` with a callable
+        # argument, which Dynamo cannot trace ("constant-like method call with non-constant args").
+        # These are plain bools, so the compiled forward branches on a constant instead.
+        self._sample_lbl_und: bool = self.lbl_config.method == "sample" and self.lbl_config.coeff_und is not None
+        self._sample_lbl_gen: bool = self.lbl_config.method == "sample" and self.lbl_config.coeff_gen is not None
 
     def forward(
         self,
@@ -1087,12 +1447,100 @@ class MoTDecoderLayer(nn.Module):
             natten_metadata: Optional NATTEN metadata for neighborhood attention.
             memory_value: Read-only tensor container from MemoryState.read_for_layer().
             gen_only: When True, skip the understanding pathway (und K/V come from cache).
+                Target-only teacher forcing also slices away control GEN rows
+                before every decoder operation and restores the full layout on return.
         """
+        if getattr(memory_value, "und_only", False):
+            und = get_und_seq(input)
+            normalized = self.input_layernorm(und)
+            und_pack = from_und_gen_splits(normalized, normalized.new_empty((0, normalized.shape[-1])), input)
+            cos, sin = packed_position_embeddings
+            positions = (
+                from_und_gen_splits(get_und_seq(cos), get_gen_seq(cos)[:0], cos),
+                from_und_gen_splits(get_und_seq(sin), get_gen_seq(sin)[:0], sin),
+            )
+            attn_out, kv_to_store = self.self_attn(
+                und_pack,
+                attention_mask,
+                positions,
+                memory_value=memory_value,
+            )
+            residual = und + get_und_seq(attn_out)
+            normalized = self.post_attention_layernorm(residual)
+            token_mask = _real_token_mask(normalized.shape[0], input["_num_causal_tokens"], normalized.device)
+            mlp_out, metadata = _run_mlp(self.mlp, normalized, token_mask)
+            return (
+                from_und_gen_splits(residual + mlp_out, get_gen_seq(input), input),
+                {"und": metadata} if metadata is not None else {},
+                kv_to_store,
+            )
+
+        target_only_no_text = gen_only and bool(getattr(memory_value, "target_only_no_text", False))
+        text_cache = getattr(memory_value, "text_cache", None)
+        cached_text = text_cache is not None and text_cache.hidden_output is not None
+        layer_input = input
+        layer_position_embeddings = packed_position_embeddings
+        target_start = 0
+        target_end = 0
+        if target_only_no_text:
+            if natten_metadata is not None:
+                raise ValueError("Target-only teacher forcing does not support context-parallel NATTEN metadata.")
+            if self._sample_lbl_und or self._sample_lbl_gen:
+                raise ValueError("Target-only teacher forcing does not support sample load-balancing metadata.")
+            if isinstance(self.mlp, Qwen3VLMoeTextSparseMoeBlock) or isinstance(
+                self.mlp_moe_gen, Qwen3VLMoeTextSparseMoeBlock
+            ):
+                raise ValueError("Target-only teacher forcing currently supports dense decoder MLPs only.")
+            target_start = int(getattr(memory_value, "target_gen_start", 0))
+            target_length = int(getattr(memory_value, "target_gen_length", 0))
+            target_end = target_start + target_length
+            full_gen_input = get_gen_seq(input)  # [N_gen,hidden_size]
+            full_gen_real_tokens = int(input["_num_full_tokens"])
+            if full_gen_real_tokens != target_end:
+                raise ValueError(
+                    "Target-only teacher forcing requires the real GEN stream to end at the target range; "
+                    f"range ends at {target_end}, but the pack reports {full_gen_real_tokens} real rows."
+                )
+            if target_start < 0 or target_length <= 0 or target_end > full_gen_input.shape[0]:
+                raise ValueError(
+                    "Target-only teacher forcing received an invalid GEN range "
+                    f"[{target_start}, {target_end}) for {full_gen_input.shape[0]} rows."
+                )
+            target_gen_input = full_gen_input[target_start:target_end]  # [N_target,hidden_size]
+            empty_und_input = target_gen_input.new_empty((0, target_gen_input.shape[-1]))  # [0,hidden_size]
+            layer_input = from_und_gen_splits(empty_und_input, target_gen_input, input)
+            layer_input["_num_causal_tokens"] = 0
+            layer_input["_num_full_tokens"] = target_length
+            if "_causal_sample_ids" in layer_input:
+                layer_input["_causal_sample_ids"] = layer_input["_causal_sample_ids"][:0]  # [0]
+            if "_full_only_sample_ids" in layer_input:
+                layer_input["_full_only_sample_ids"] = layer_input["_full_only_sample_ids"][
+                    target_start:target_end
+                ]  # [N_target]
+
+            full_cos, full_sin = packed_position_embeddings
+            target_cos = get_gen_seq(full_cos)[target_start:target_end]  # [N_target,head_dim]
+            target_sin = get_gen_seq(full_sin)[target_start:target_end]  # [N_target,head_dim]
+            empty_und_cos = target_cos.new_empty((0, target_cos.shape[-1]))  # [0,head_dim]
+            empty_und_sin = target_sin.new_empty((0, target_sin.shape[-1]))  # [0,head_dim]
+            layer_position_embeddings = (
+                from_und_gen_splits(empty_und_cos, target_cos, full_cos),
+                from_und_gen_splits(empty_und_sin, target_sin, full_sin),
+            )
+
         # Pre-Attention layernorm
+        if gen_only or cached_text:
+            norm_und = get_und_seq(layer_input)  # [N_und,hidden_size], empty in target-only mode
+        else:
+            norm_und = _apply_request_rms_norm(
+                self.input_layernorm, get_und_seq(layer_input), memory_value
+            )  # [N_und,hidden_size]
         pack_norm_out = from_und_gen_splits(
-            self.input_layernorm(get_und_seq(input)),  # [N_und,hidden_size]
-            self.input_layernorm_moe_gen(get_gen_seq(input)),  # [N_gen,hidden_size]
-            input,
+            norm_und,
+            _apply_request_rms_norm(
+                self.input_layernorm_moe_gen, get_gen_seq(layer_input), memory_value
+            ),  # [N_gen,hidden_size]
+            layer_input,
         )  # [N_und+N_gen,hidden_size]
 
         # Self Attention + Residual
@@ -1115,7 +1563,7 @@ class MoTDecoderLayer(nn.Module):
             # onto a length-0 ``q_und`` / ``k_und`` and crash.  When the
             # outer pack is unpadded (eager AR path), the und cos/sin
             # already have length 0 and this slice is a no-op.
-            _cos, _sin = packed_position_embeddings
+            _cos, _sin = layer_position_embeddings
             _empty_cos_und = get_und_seq(_cos)[:0]
             _empty_sin_und = get_und_seq(_sin)[:0]
             gen_position_embeddings = (
@@ -1134,37 +1582,44 @@ class MoTDecoderLayer(nn.Module):
             # No residual_und here: the gen_only MLP branch below builds its own
             # length-0 und sequence for ``mlp_out_und_seq``; carrying one through
             # this branch is dead code.
-            residual_gen = get_gen_seq(input) + gen_attn_out
+            residual_gen = get_gen_seq(layer_input) + gen_attn_out
         else:
             # STANDARD PATH: Process both und and gen tokens
             pack_attn_out, kv_to_store = self.self_attn(
                 pack_norm_out,
                 attention_mask,
-                packed_position_embeddings,
+                layer_position_embeddings,
                 natten_metadata=natten_metadata,
                 memory_value=memory_value,
             )
-            residual_und = get_und_seq(input) + get_und_seq(pack_attn_out)  # [N_und,hidden_size]
-            residual_gen = get_gen_seq(input) + get_gen_seq(pack_attn_out)  # [N_gen,hidden_size]
+            residual_und = get_und_seq(layer_input) + get_und_seq(pack_attn_out)  # [N_und,hidden_size]
+            residual_gen = get_gen_seq(layer_input) + get_gen_seq(pack_attn_out)  # [N_gen,hidden_size]
 
         # Pre-MLP layernorm and processing
         lbl_metadata_dict: dict[str, LBLMetadata] = dict()
+        gen_sample_ids = None
+        gen_num_samples = None
+        if self._sample_lbl_gen:
+            gen_sample_ids, gen_num_samples = _get_local_sample_ids(layer_input, "gen")
 
         if gen_only:
             # gen_only: skip und, compute gen tokens only
             ln_out_und = residual_gen.new_empty(0, residual_gen.shape[-1])
-            ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)
+            ln_out_gen = _apply_request_rms_norm(self.post_attention_layernorm_moe_gen, residual_gen, memory_value)
 
-            # UNPAD MLP INPUT (gen only)
-            gen_len = pack_attn_out["_num_full_tokens"]
-            ln_out_gen_unpadded = ln_out_gen[:gen_len]  # [N_gen_unpadded,hidden_size]
+            # MASK MLP PADDING (gen only)
+            _, gen_len = get_num_real_tokens(pack_attn_out)
+            gen_token_mask = _real_token_mask(ln_out_gen.shape[0], gen_len, ln_out_gen.device)  # [N_gen]
 
             # Run MLP (gen only)
-            mlp_out_gen_unpadded, lbl_metadata_gen = _run_mlp(self.mlp_moe_gen, ln_out_gen_unpadded)
-            # mlp_out_gen_unpadded: [N_gen_unpadded,hidden_size]
-
-            # PAD MLP OUTPUT (gen only)
-            mlp_out_gen = torch.cat([mlp_out_gen_unpadded, ln_out_gen[gen_len:]], dim=0)  # [N_gen,hidden_size]
+            mlp_out_gen, lbl_metadata_gen = _run_mlp(
+                self.mlp_moe_gen,
+                ln_out_gen,
+                gen_token_mask,
+                sample_ids=gen_sample_ids,
+                num_samples=gen_num_samples,
+            )
+            # mlp_out_gen: [N_gen,hidden_size], zero on the padding rows
 
             # Build metadata dict (no und metadata in optimized path)
             if lbl_metadata_gen is not None:
@@ -1175,35 +1630,71 @@ class MoTDecoderLayer(nn.Module):
             mlp_out_gen_seq = residual_gen + mlp_out_gen
         else:
             # STANDARD PATH: Process both und and gen tokens
-            ln_out_und = self.post_attention_layernorm(residual_und)  # [N_und,hidden_size]
-            ln_out_gen = self.post_attention_layernorm_moe_gen(residual_gen)  # [N_gen,hidden_size]
+            ln_out_und = (
+                residual_und
+                if cached_text
+                else _apply_request_rms_norm(self.post_attention_layernorm, residual_und, memory_value)
+            )  # [N_und,hidden_size]
+            ln_out_gen = _apply_request_rms_norm(
+                self.post_attention_layernorm_moe_gen, residual_gen, memory_value
+            )  # [N_gen,hidden_size]
 
-            # UNPAD MLP INPUT ===============
+            # MASK MLP PADDING ===============
             # NOTE: This is only need for the MoE auxiliary loss computation and to avoid
             #       artificial expert inbalance due to routing padding tokens.
-            gen_len = pack_attn_out["_num_full_tokens"]
-            und_len = pack_attn_out["_num_causal_tokens"]
-            ln_out_und_unpadded = ln_out_und[:und_len]  # [N_und_unpadded,hidden_size]
-            ln_out_gen_unpadded = ln_out_gen[:gen_len]  # [N_gen_unpadded,hidden_size]
+            und_len, gen_len = get_num_real_tokens(pack_attn_out)
+            und_token_mask = _real_token_mask(ln_out_und.shape[0], und_len, ln_out_und.device)  # [N_und]
+            gen_token_mask = _real_token_mask(ln_out_gen.shape[0], gen_len, ln_out_gen.device)  # [N_gen]
 
-            mlp_out_und_unpadded, lbl_metadata_und = _run_mlp(self.mlp, ln_out_und_unpadded)
-            # mlp_out_und_unpadded: [N_und_unpadded,hidden_size]
-            mlp_out_gen_unpadded, lbl_metadata_gen = _run_mlp(self.mlp_moe_gen, ln_out_gen_unpadded)
-            # mlp_out_gen_unpadded: [N_gen_unpadded,hidden_size]
+            und_sample_ids = None
+            und_num_samples = None
+            if self._sample_lbl_und:
+                und_sample_ids, und_num_samples = _get_local_sample_ids(layer_input, "und")
 
-            # PAD MLP OUTPUT ===============
-            mlp_out_und = torch.cat([mlp_out_und_unpadded, ln_out_und[und_len:]], dim=0)  # [N_und,hidden_size]
-            mlp_out_gen = torch.cat([mlp_out_gen_unpadded, ln_out_gen[gen_len:]], dim=0)  # [N_gen,hidden_size]
+            if cached_text:
+                mlp_out_und, lbl_metadata_und = ln_out_und, None  # [N_und,hidden_size], unused caption residual
+            else:
+                mlp_out_und, lbl_metadata_und = _run_mlp(
+                    self.mlp,
+                    ln_out_und,
+                    und_token_mask,
+                    sample_ids=und_sample_ids,
+                    num_samples=und_num_samples,
+                )
+            # mlp_out_und: [N_und,hidden_size], zero on the padding rows
+            mlp_out_gen, lbl_metadata_gen = _run_mlp(
+                self.mlp_moe_gen,
+                ln_out_gen,
+                gen_token_mask,
+                sample_ids=gen_sample_ids,
+                num_samples=gen_num_samples,
+            )
+            # mlp_out_gen: [N_gen,hidden_size], zero on the padding rows
 
             if lbl_metadata_und is not None:
                 lbl_metadata_dict["und"] = lbl_metadata_und
             if lbl_metadata_gen is not None:
                 lbl_metadata_dict["gen"] = lbl_metadata_gen
 
-            mlp_out_und_seq = residual_und + mlp_out_und  # [N_und,hidden_size]
+            if cached_text:
+                assert text_cache is not None and text_cache.hidden_output is not None
+                mlp_out_und_seq = text_cache.hidden_output  # [N_und,hidden_size]
+            else:
+                mlp_out_und_seq = residual_und + mlp_out_und  # [N_und,hidden_size]
+                if text_cache is not None:
+                    text_cache.hidden_output = mlp_out_und_seq
             mlp_out_gen_seq = residual_gen + mlp_out_gen  # [N_gen,hidden_size]
 
-        return from_und_gen_splits(mlp_out_und_seq, mlp_out_gen_seq, input), lbl_metadata_dict, kv_to_store
+        layer_output = from_und_gen_splits(mlp_out_und_seq, mlp_out_gen_seq, layer_input)
+        if target_only_no_text:
+            full_gen_len = get_gen_seq(input).shape[0]
+            restored_gen = F.pad(  # [N_gen,hidden_size]
+                get_gen_seq(layer_output),
+                (0, 0, target_start, full_gen_len - target_end),
+            )
+            restored_und = get_und_seq(input).new_zeros(get_und_seq(input).shape)  # [N_und,hidden_size]
+            layer_output = from_und_gen_splits(restored_und, restored_gen, input)
+        return layer_output, lbl_metadata_dict, kv_to_store
 
     def reasoner_forward(
         self,
@@ -1250,8 +1741,9 @@ class MoTDecoderLayer(nn.Module):
         # and ``Qwen3VLMoeTextSparseMoeBlock`` (returns ``(Tensor, LBLMetadata)``).
         # The MoE block expects flat ``[N, hidden_size]`` input, so we flatten and
         # reshape back.  In inference we discard the LBL metadata.
+        # No token mask: this path runs one dense reasoner batch, whose rows are all real.
         B, T, H = h.shape
-        mlp_out, _ = _run_mlp(self.mlp, h.reshape(B * T, H))  # [B*T,hidden_size]
+        mlp_out, _ = _run_mlp(self.mlp, h.reshape(B * T, H), None)  # [B*T,hidden_size]
         mlp_out = mlp_out.view(B, T, H)
         return residual + mlp_out  # [B,T,hidden_size]
 
@@ -1270,6 +1762,7 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
         qk_norm_for_text: bool,
         qk_norm_for_diffusion: bool,
         use_und_k_norm_for_gen: bool,
+        include_gen_pathway: bool = True,
     ):
         super().__init__(config)
         _impl_init(
@@ -1279,10 +1772,8 @@ class Qwen3VLTextModel(Qwen3VLPreTrainedModel):
             qk_norm_for_text=qk_norm_for_text,
             qk_norm_for_diffusion=qk_norm_for_diffusion,
             use_und_k_norm_for_gen=use_und_k_norm_for_gen,
+            include_gen_pathway=include_gen_pathway,
         )
-
-    def init_taylorseer(self, cache_dic=None, current=None):
-        _impl_init_taylorseer(self, cache_dic=cache_dic, current=current)
 
     def forward(self, *args, **kwargs):
         return _impl_forward(self, *args, **kwargs)
@@ -1308,6 +1799,11 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
         gen_noisy_gating: bool = False,
         gen_cosine_router_config: CosineRouterConfig | None = None,
         gen_aux_loss_free_load_balancing_config: AuxLossFreeLoadBalancingConfig | None = None,
+        lbl_config: LBLConfig | None = None,
+        gen_moe_shared_expert: bool = False,
+        gen_moe_shared_expert_intermediate_scale: int = 1,
+        gen_moe_top_k: int | None = None,
+        include_gen_pathway: bool = True,
     ) -> None:
         super().__init__(config)
         _impl_init(
@@ -1320,10 +1816,12 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
             gen_noisy_gating=gen_noisy_gating,
             gen_cosine_router_config=gen_cosine_router_config,
             gen_aux_loss_free_load_balancing_config=gen_aux_loss_free_load_balancing_config,
+            lbl_config=lbl_config,
+            gen_moe_shared_expert=gen_moe_shared_expert,
+            gen_moe_shared_expert_intermediate_scale=gen_moe_shared_expert_intermediate_scale,
+            gen_moe_top_k=gen_moe_top_k,
+            include_gen_pathway=include_gen_pathway,
         )
-
-    def init_taylorseer(self, cache_dic=None, current=None):
-        _impl_init_taylorseer(self, cache_dic=cache_dic, current=current)
 
     def forward(self, *args, **kwargs):
         return _impl_forward(self, *args, **kwargs)
@@ -1334,9 +1832,9 @@ class Qwen3VLMoeTextModel(Qwen3VLMoePreTrainedModel):
 
 class Nemotron3DenseVLTextModel(Nemotron3DenseVLPreTrainedModel):
     """
-    Nemotron 3 Dense VL text model adapted for MoT training.
+    dense vision-language backbone text model adapted for MoT training.
     This is a wrapper around the _impl_* helpers defined above,
-    specialized for Nemotron 3 Dense VL models.
+    specialized for dense vision-language backbone models.
     """
 
     def __init__(
@@ -1346,6 +1844,7 @@ class Nemotron3DenseVLTextModel(Nemotron3DenseVLPreTrainedModel):
         qk_norm_for_text: bool,
         qk_norm_for_diffusion: bool,
         use_und_k_norm_for_gen: bool,
+        include_gen_pathway: bool = True,
     ):
         super().__init__(config)
         _impl_init(
@@ -1355,10 +1854,8 @@ class Nemotron3DenseVLTextModel(Nemotron3DenseVLPreTrainedModel):
             qk_norm_for_text=qk_norm_for_text,
             qk_norm_for_diffusion=qk_norm_for_diffusion,
             use_und_k_norm_for_gen=use_und_k_norm_for_gen,
+            include_gen_pathway=include_gen_pathway,
         )
-
-    def init_taylorseer(self, cache_dic=None, current=None) -> None:
-        _impl_init_taylorseer(self, cache_dic=cache_dic, current=current)
 
     def forward(self, *args, **kwargs):
         return _impl_forward(self, *args, **kwargs)
@@ -1674,7 +2171,7 @@ def _impl_generate_reasoner_text(
 
     ``prepare_multimodal_fn`` builds the image/video-conditioned prefill inputs
     (embeds + mrope positions). Defaults to the Qwen3-VL implementation; the
-    Nemotron 3 Dense VL reasoner injects its own SigLIP2 variant so the same
+    dense vision-language backbone reasoner injects its own SigLIP2 variant so the same
     decode loop serves both families.
 
     The loop has two phases:
@@ -2035,6 +2532,7 @@ class Qwen3VLTextForCausalLM(Qwen3VLPreTrainedModel):
             qk_norm_for_text=config.qk_norm_for_text,
             qk_norm_for_diffusion=config.qk_norm_for_diffusion,
             use_und_k_norm_for_gen=getattr(config, "use_und_k_norm_for_gen", False),
+            include_gen_pathway=getattr(config, "include_gen_pathway", True),
         )
         self.vocab_size = text_config.vocab_size
         self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
@@ -2170,7 +2668,12 @@ class Qwen3VLMoeTextForCausalLM(Qwen3VLMoePreTrainedModel):
     # lm_head.weight is tied to model.embed_tokens.weight
     _tied_weights_keys: list[str] = ["lm_head.weight"]
 
-    def __init__(self, config: Qwen3VLMoeMoTConfig):
+    def __init__(
+        self,
+        config: Qwen3VLMoeMoTConfig,
+        *,
+        lbl_config: LBLConfig | None = None,
+    ) -> None:
         super().__init__(config.full_config)
 
         text_config = config.text_config
@@ -2179,9 +2682,18 @@ class Qwen3VLMoeTextForCausalLM(Qwen3VLMoePreTrainedModel):
             qk_norm_for_text=config.qk_norm_for_text,
             qk_norm_for_diffusion=config.qk_norm_for_diffusion,
             use_und_k_norm_for_gen=getattr(config, "use_und_k_norm_for_gen", False),
+            include_gen_pathway=getattr(config, "include_gen_pathway", True),
             gen_noisy_gating=config.gen_noisy_gating,
             gen_cosine_router_config=getattr(config, "gen_cosine_router_config", None),
             gen_aux_loss_free_load_balancing_config=config.gen_aux_loss_free_load_balancing_config,
+            lbl_config=lbl_config,
+            gen_moe_shared_expert=getattr(config, "gen_moe_shared_expert", False),
+            gen_moe_shared_expert_intermediate_scale=getattr(
+                config,
+                "gen_moe_shared_expert_intermediate_scale",
+                1,
+            ),
+            gen_moe_top_k=getattr(config, "gen_moe_top_k", None),
         )
         self.vocab_size = text_config.vocab_size
         self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
@@ -2220,6 +2732,10 @@ class Qwen3VLMoeTextForCausalLM(Qwen3VLMoePreTrainedModel):
             elif "router_bias" in original_name:
                 # Learned cosine-router de-sink bias is gen-tower only (the und tower
                 # has no router_bias counterpart), so keep its zero-init.
+                pass
+            elif "shared_expert" in original_name:
+                # Shared expert is gen-tower only with no und counterpart; keep its
+                # init_weights values (random up-proj, zero down-proj).
                 pass
             else:
                 raise ValueError(f"Could not find {original_name} in state_dict for initialization of {name}")
@@ -2349,7 +2865,7 @@ def _load_bundled_vision_tower(local_dir: str | None) -> tuple[str, dict, dict] 
 
 
 class Nemotron3DenseVLTextForCausalLM(Nemotron3DenseVLPreTrainedModel):
-    """Causal LM head on top of the Nemotron 3 Dense VL MoT text model."""
+    """Causal LM head on top of the dense vision-language backbone MoT text model."""
 
     _tied_weights_keys: list[str] = []
 
@@ -2370,11 +2886,12 @@ class Nemotron3DenseVLTextForCausalLM(Nemotron3DenseVLPreTrainedModel):
             qk_norm_for_text=config.qk_norm_for_text,
             qk_norm_for_diffusion=config.qk_norm_for_diffusion,
             use_und_k_norm_for_gen=getattr(config, "use_und_k_norm_for_gen", False),
+            include_gen_pathway=getattr(config, "include_gen_pathway", True),
         )
         self.vocab_size = text_config.vocab_size
         self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)
 
-        assert config.vision_config is None, "Nemotron 3 Dense VL has no vision config"
+        assert config.vision_config is None, "dense vision-language backbone has no vision config"
 
         self.post_init()
 
@@ -2586,9 +3103,7 @@ class Nemotron3DenseVLTextForCausalLM(Nemotron3DenseVLPreTrainedModel):
         state = {k[len("model.") :]: v for k, v in state.items()}
         missing, unexpected = encoder.load_state_dict(state, strict=False)
         if missing or unexpected:
-            raise RuntimeError(
-                f"Vision tower weight load mismatch: missing={missing[:3]} unexpected={unexpected[:3]}"
-            )
+            raise RuntimeError(f"Vision tower weight load mismatch: missing={missing[:3]} unexpected={unexpected[:3]}")
         self.visual = encoder
         # Plumb multimodal token ids for get_rope_index / get_placeholder_mask.
         self.config.image_token_id = top_cfg["image_token_id"]

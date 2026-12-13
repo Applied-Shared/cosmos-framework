@@ -27,7 +27,7 @@ This implementation combines elements from:
 
 Key differences from MuonWithAuxAdamW:
 - Uses all-to-all instead of all-gather (no redundant NS computation)
-- Batches params in groups of world_size for efficient distribution
+- Megabatches params in groups of world_size * K for efficient distribution
 - Supports submatrix selection (fraction parameter) for sparse orthogonalization
 - Each rank computes NS for exactly one param per batch (truly parallel)
 
@@ -68,8 +68,8 @@ redundant compute:
       --- all_to_all #2 (transpose back) --->  each GPU gets its own
           orthogonalized slice of every matrix, then applies the update.
 
-Matrices are grouped by local shard shape into batches of world_size so the
-all-to-all tensors are uniform (see ``_create_dion2_batches``). With
+Matrices are grouped by global shape and dtype into batches of ``world_size * K``
+so the all-to-all tensors are uniform (see ``_create_dion2_batches``). With
 ``fraction < 1.0`` only the top-k rows/cols (by L1 norm) are sent through this
 dance, and the unselected part is carried forward via error feedback.
 
@@ -90,24 +90,55 @@ the optimizer step becomes a step-time bottleneck.
 """
 
 import math
+import re
+from collections.abc import Callable, Iterable
+from typing import ParamSpec, TypeVar
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import transformer_engine as te
 import transformer_engine_torch as tex
-from torch.distributed.tensor import DTensor, Shard
+from torch.distributed.device_mesh import DeviceMesh
+from torch.distributed.tensor import DTensor, Placement, Shard
 
 from cosmos_framework.utils import log
 from cosmos_framework.utils.misc import get_local_tensor_if_DTensor
 from cosmos_framework.utils.generator.aux_optimizer_utils import (
-    DEFAULT_ADAMW_MODULE_KEYWORDS,
     compute_pre_ns_update,
-    compute_pre_ns_update_moe_expert,
+    compute_pre_ns_updates_and_pack,
+    create_moe_megabatches,
+    pair_moe_gate_up_down_params,
     split_orthogonalizable_params,
+    step_stacked_expert_params,
+    validate_split_expert_ns_config,
     zeropower_via_newtonschulz5,
     zeropower_via_newtonschulz5_batched,
 )
+from cosmos_framework.utils.generator.optimizer import require_fp32_param_group
+
+_Dion2PhaseArgs = ParamSpec("_Dion2PhaseArgs")
+_Dion2PhaseResult = TypeVar("_Dion2PhaseResult")
+
+
+@torch.compile(fullgraph=True)
+def _apply_dion2_distributed_updates_compiled(
+    local_params: list[torch.Tensor],
+    back_local: torch.Tensor,
+    active_indices: list[int],
+    base_lrs: list[float | torch.Tensor],
+    weight_decays: list[float],
+    adjusted_lr_ratios: list[float],
+) -> None:  # local_params: [M,N] each, back_local: [S,...], returns None
+    """Apply one active distributed DION2 batch to the FP32 parameters in place."""
+    for local_param, active_index, base_lr, weight_decay, adjusted_lr_ratio in zip(
+        local_params, active_indices, base_lrs, weight_decays, adjusted_lr_ratios
+    ):
+        update_local = back_local[active_index]  # matching local update shard
+        local_param.mul_(1 - base_lr * weight_decay)  # local parameter shard
+        local_param.add_(
+            update_local.to(local_param.dtype) * base_lr, alpha=-adjusted_lr_ratio
+        )  # local parameter shard
 
 
 class Dion2WithAuxAdamW(torch.optim.Optimizer):
@@ -121,7 +152,16 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
     - All-to-all communication for efficient distributed NS (no redundant compute)
     - Submatrix selection: only orthogonalize top-k rows/columns
     - Error feedback: maintains momentum for unselected parts
-    - Batched processing: handles world_size params per batch
+    - Megabatched processing: handles world_size * K same-shape params per redistribution
+    - Optional DION2 Hyperball (DION2H) updates with fixed Frobenius radii
+
+    Parameter precision: every parameter must be FP32, which
+    :meth:`add_param_group` enforces. Both the DION2 and the auxiliary AdamW update
+    are applied to the parameter in place in FP32, so there are no FP32 master
+    weights. To keep the forward/backward in BF16, wrap the model in FSDP2 with
+    ``MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)``:
+    FSDP down-casts for compute and all-gather while the sharded parameter this
+    optimizer steps stays FP32. Do not cast the parameters themselves.
 
     Args:
         params: Iterable of parameters to optimize.
@@ -136,11 +176,34 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         adam_betas: Beta coefficients for the auxiliary AdamW side.
         eps: Epsilon for AdamW numerical stability.
         use_distributed: Whether to use distributed operations.
+        capturable: Must be ``True`` (the default); passing ``False`` raises. Only the
+            CUDA-graph-capturable update is implemented: ``lr`` and the per-group ``step``
+            are kept as device tensors and dispatched to Transformer Engine's
+            ``multi_tensor_adam_capturable``. The keyword is retained because the
+            factory in ``utils/optimizer.py`` passes it explicitly.
+        max_dion2_megabatch_width: Maximum number of same-shape matrices processed per rank.
+        dion2_profile_phases: Whether to emit Torch Profiler and NVTX phase ranges.
+        split_expert_gate_up: When True, both routed gate_up_proj [E,H,2I]
+            parameters and fused 2-D shared-expert gate_up_proj [2I,H] parameters
+            are split into separate gate and up matrices before Newton-Schulz.
+            Enables finer-grained orthogonalization and routed-expert megabatching.
+        batch_split_expert_ns: When True (and split_expert_gate_up=True), gate+up+down
+            matrices for one layer are batched into a single NS call. Superseded by
+            the megabatch path when max_moe_expert_ns_matrices > 0.
+        max_moe_expert_ns_matrices: Maximum total number of [E, H, I] expert matrices
+            per NS call across K layers. K = max(1, value // (3 * E_local)). 0 (default)
+            means K=1 (one layer per NS call). Requires split_expert_gate_up=True.
+        dion2_hyperball: Whether to wrap every DION2 matrix update in Hyperball normalization/retraction.
+        dion2_hyperball_exact_lr_conversion: Whether to preserve the actual
+            orthogonalized-update norm and apply vanilla DION2 LR scaling before retraction.
+        dion2_hyperball_skip_patterns: Regexes that keep matching DION2 matrices on
+            vanilla DION2 while Hyperball is enabled for the remaining matrices.
+        hyperball_eps: Epsilon used for Hyperball update and weight normalization.
     """
 
     def __init__(
         self,
-        params,
+        params: Iterable[nn.Parameter | dict[str, object]],
         lr: float = 1e-4,
         muon_momentum: float = 0.95,
         muon_lr_scale: float = 0.2,
@@ -152,12 +215,32 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         adam_betas: tuple[float, float] = (0.9, 0.95),
         eps: float = 1e-8,
         use_distributed: bool = True,
-        capturable: bool = False,
-        master_weights: bool = False,
-        adamw_module_keywords: tuple[str, ...] | None = None,
+        capturable: bool = True,
         expert_param_keywords: tuple[str, ...] | None = None,
-        **kwargs,
-    ):
+        orthogonalize_skip_patterns: tuple[str, ...] | None = None,
+        max_dion2_megabatch_width: int = 25,
+        dion2_profile_phases: bool = False,
+        split_expert_gate_up: bool = False,
+        batch_split_expert_ns: bool = False,
+        max_moe_expert_ns_matrices: int = 0,
+        dion2_hyperball: bool = False,
+        dion2_hyperball_exact_lr_conversion: bool = False,
+        dion2_hyperball_skip_patterns: tuple[str, ...] | None = None,
+        hyperball_eps: float = 1e-8,
+        **kwargs: object,
+    ) -> None:
+        if "dion2_megabatch_width" in kwargs:
+            raise TypeError("dion2_megabatch_width has been removed; use max_dion2_megabatch_width instead")
+        if "master_weights" in kwargs:
+            # Not silently ignored: a caller asking for master weights is asking for
+            # precision this optimizer no longer provides that way, and would otherwise
+            # get a warning buried in the log.
+            raise ValueError(
+                "Dion2WithAuxAdamW no longer maintains FP32 master weights -- its parameters "
+                "must already be FP32, which makes a master a bit-identical duplicate (see the "
+                "class docstring). Drop the master_weights argument."
+            )
+
         if kwargs:
             ignored_keys = list(kwargs.keys())
             expected_ignored = {"fused", "keys_to_select", "adamw_betas", "adamw_eps"}
@@ -169,10 +252,40 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
 
         if not (0.0 < fraction <= 1.0):
             raise ValueError(f"fraction must be in (0, 1], got {fraction}")
+        if isinstance(max_dion2_megabatch_width, bool) or not isinstance(max_dion2_megabatch_width, int):
+            raise TypeError(
+                f"max_dion2_megabatch_width must be a positive non-boolean integer, got {max_dion2_megabatch_width!r}"
+            )
+        if max_dion2_megabatch_width < 1:
+            raise ValueError(f"max_dion2_megabatch_width must be at least 1, got {max_dion2_megabatch_width}")
+        if not isinstance(dion2_profile_phases, bool):
+            raise TypeError(f"dion2_profile_phases must be a bool, got {dion2_profile_phases!r}")
+        validate_split_expert_ns_config(split_expert_gate_up, batch_split_expert_ns, fraction=fraction)
+        if max_moe_expert_ns_matrices < 0:
+            raise ValueError(f"max_moe_expert_ns_matrices must be >= 0, got {max_moe_expert_ns_matrices}")
+        if not isinstance(dion2_hyperball, bool):
+            raise TypeError(f"dion2_hyperball must be a bool, got {dion2_hyperball!r}")
+        if not isinstance(dion2_hyperball_exact_lr_conversion, bool):
+            raise TypeError(
+                f"dion2_hyperball_exact_lr_conversion must be a bool, got {dion2_hyperball_exact_lr_conversion!r}"
+            )
+        if dion2_hyperball_exact_lr_conversion and not dion2_hyperball:
+            raise ValueError("DION2H LR conversion requires dion2_hyperball=True")
+        if dion2_hyperball_skip_patterns and not dion2_hyperball:
+            raise ValueError("dion2_hyperball_skip_patterns requires dion2_hyperball=True")
+        if isinstance(hyperball_eps, bool) or not isinstance(hyperball_eps, (int, float)):
+            raise TypeError(f"hyperball_eps must be a positive number, got {hyperball_eps!r}")
+        if not math.isfinite(hyperball_eps) or hyperball_eps <= 0:
+            raise ValueError(f"hyperball_eps must be finite and positive, got {hyperball_eps!r}")
+        if dion2_hyperball and fraction != 1.0:
+            raise ValueError("DION2 Hyperball currently requires fraction=1.0")
 
-        # Master weights requires capturable mode
-        if master_weights and not capturable:
-            raise RuntimeError("Master weights is currently only supported with capturable=True.")
+        # Only the capturable update is implemented: lr and the per-group step are held as
+        # device tensors and dispatched to TE's multi_tensor_adam_capturable. The factory in
+        # utils/optimizer.py always passes True, so the non-capturable branches were dead
+        # and have been removed.
+        if not capturable:
+            raise ValueError("Dion2WithAuxAdamW only supports capturable=True.")
 
         # Store hyperparameters
         # Note: lr is accessed via property that reads from param_groups
@@ -180,33 +293,46 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         self.wd = weight_decay
         self.muon_momentum = muon_momentum
         self.muon_lr_scale = muon_lr_scale
+        # Shape -> LR scaling ratio; see _get_adjusted_lr_ratio.
+        self._adjusted_lr_ratios: dict[tuple[tuple[int, ...], bool], float] = {}
         self.ns_steps = ns_steps
         self.nesterov = nesterov
         self.fraction = fraction
         self.ef_decay = ef_decay
         self.adam_betas = tuple(adam_betas) if isinstance(adam_betas, list) else adam_betas
         self.eps = eps
+        self.max_dion2_megabatch_width: int = max_dion2_megabatch_width
+        self.dion2_profile_phases = dion2_profile_phases
+        self.split_expert_gate_up = split_expert_gate_up
+        self.batch_split_expert_ns = batch_split_expert_ns
+        self.max_moe_expert_ns_matrices = max_moe_expert_ns_matrices
+        self.dion2_hyperball = dion2_hyperball
+        self.dion2_hyperball_exact_lr_conversion = dion2_hyperball_exact_lr_conversion
+        self.dion2_hyperball_skip_patterns = tuple(dion2_hyperball_skip_patterns or ())
+        self._dion2_hyperball_skip_res = [re.compile(pattern) for pattern in self.dion2_hyperball_skip_patterns]
+        self.hyperball_eps = float(hyperball_eps)
 
-        # Name substrings that route an nn.Linear to AdamW (output heads). Used by
-        # categorize_params alongside tied-weight / vocab-shape detection.
-        self.adamw_module_keywords = (
-            tuple(adamw_module_keywords) if adamw_module_keywords else DEFAULT_ADAMW_MODULE_KEYWORDS
-        )
         # Name substrings that route stacked MoE expert params ([E, M, N]) to the
         # DION2 side (each expert slice orthogonalized). Empty = experts stay on
         # AdamW (no behavior change).
         self.expert_param_keywords = tuple(expert_param_keywords) if expert_param_keywords else ()
+        # Regex patterns (matched against param names) that force matching 2D Linear
+        # weights onto the auxiliary AdamW side (skip DION2 orthogonalization), in
+        # addition to the default head detection. E.g. r"\.gate\.weight$" for MoE
+        # routers. Empty = nothing extra skipped (no behavior change).
+        self.orthogonalize_skip_patterns = tuple(orthogonalize_skip_patterns) if orthogonalize_skip_patterns else ()
 
         # Distributed settings
         self.use_distributed = use_distributed and dist.is_initialized()
         self._world_size = 1
         self._device_rank = 0
         self._process_group = None
-        self._device_mesh = None
+        self._device_mesh: DeviceMesh | None = None
 
-        # Master weights settings (for mixed-precision training stability)
+        # ``capturable`` is always True (enforced above) and is kept as an attribute
+        # because external code duck-types on it to detect the group-level step
+        # convention (see ``DistillationTrainer._uses_group_step``).
         self.capturable = capturable
-        self.master_weights = master_weights
 
         # Parameter lists
         self.dion2_params: list[nn.Parameter] = []
@@ -215,18 +341,24 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         self.stacked_dion2_params: list[nn.Parameter] = []
         self.param_to_name: dict[nn.Parameter, str] = {}
         self._dion2_batches: list[list[nn.Parameter]] = []
-
-        # Master weight copies (populated by _create_master_weights after categorize_params)
-        self._dion2_masters: list[torch.Tensor] = []
-        self._adamw_masters: list[torch.Tensor] = []
+        # Frozen during parameter categorization so optimizer steps never need to
+        # inspect parameter names. Batch membership is frozen when batches are built.
+        self._shared_expert_gate_up_param_ids: set[int] = set()
+        self._split_shared_gate_up_batch_ids: set[int] = set()
+        self._hyperball_param_ids: set[int] = set()
+        self._hyperball_classification_frozen = False
+        self._hyperball_dense_batch_ids: set[int] = set()
+        self._dense_owner_radii: dict[int, torch.Tensor] = {}
+        # Split-expert pair tracking (gate_up + down pairs for multi-layer NS batching).
+        self._split_expert_pairs: list[tuple[nn.Parameter, nn.Parameter]] = []
+        self._split_expert_param_ids: set[int] = set()
+        self._moe_megabatches: list[list[tuple[nn.Parameter, nn.Parameter]]] = []
 
         # Transformer Engine fused Adam. The zero buffer is the noop flag required
         # as the second argument of TE's multi_tensor_applier; it is a fixed
         # constant here (no AMP overflow handling).
         self._dummy_overflow_buf = torch.tensor([0], dtype=torch.int, device="cuda")
-        self._multi_tensor_adam = tex.multi_tensor_adam
         self._multi_tensor_adam_capturable = tex.multi_tensor_adam_capturable
-        self._multi_tensor_adam_capturable_master = tex.multi_tensor_adam_capturable_master
 
         # Initialize base optimizer. betas / eps go in the defaults so each param
         # group carries them (FusedAdam convention); the AdamW step reads them
@@ -234,15 +366,15 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         defaults = dict(lr=lr, weight_decay=weight_decay, betas=self.adam_betas, eps=eps)
         super().__init__(params, defaults)
 
-        # Convert LR to tensor for capturable mode
-        if capturable:
-            for idx, group in enumerate(self.param_groups):
-                if len(group["params"]) == 0:
-                    continue
-                device = group["params"][0].device
-                if isinstance(group["lr"], float):
-                    group["lr"] = torch.tensor(group["lr"], dtype=torch.float32)
-                self.param_groups[idx]["lr"] = group["lr"].to(device=device)
+        # Convert LR to a device tensor: the capturable kernels read it from device memory
+        # (and an LR scheduler then updates it in place rather than rebinding a float).
+        for idx, group in enumerate(self.param_groups):
+            if len(group["params"]) == 0:
+                continue
+            device = group["params"][0].device
+            if isinstance(group["lr"], float):
+                group["lr"] = torch.tensor(group["lr"], dtype=torch.float32)
+            self.param_groups[idx]["lr"] = group["lr"].to(device=device)
 
         # id(param) -> owning param_group, so the DION2 and AdamW updates can read
         # the *per-group* lr / weight_decay (honors lr_multipliers and
@@ -250,13 +382,41 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         # to a single global lr/wd, matching the original (reference) behavior.
         self._param_group_map: dict[int, dict] = {}
         self._adamw_param_ids: set[int] = set()
-        # Master weights are created lazily on the first step() (FusedAdam-style),
-        # so that after a checkpoint resume they are rebuilt from the *restored*
-        # params rather than the freshly-initialized ones.
-        self._masters_initialized = False
-        self._param_to_master: dict[int, torch.Tensor] = {}
 
-        log.info(f"Dion2WithAuxAdamW master_weights: {master_weights} capturable: {capturable}")
+        if dion2_hyperball and not dion2_hyperball_exact_lr_conversion:
+            dion2_lr_rule = "effective_ratio=1.0 (direct Hyperball; muon_lr_scale ignored)"
+            if self.dion2_hyperball_skip_patterns:
+                dion2_lr_rule += "; Hyperball-skipped matrices use vanilla DION2 scaling"
+        else:
+            dion2_lr_rule = f"effective_ratio={muon_lr_scale} * sqrt(max(M,N))"
+        log.info(
+            f"Dion2WithAuxAdamW capturable: {capturable} "
+            f"dion2_hyperball: {dion2_hyperball} "
+            f"dion2_hyperball_exact_lr_conversion: {dion2_hyperball_exact_lr_conversion} "
+            f"dion2_hyperball_skip_patterns: {self.dion2_hyperball_skip_patterns} "
+            f"dion2_lr_rule: {dion2_lr_rule}"
+        )
+
+    def add_param_group(self, param_group: dict) -> None:
+        """Register a param group, rejecting any parameter that is not FP32.
+
+        ``torch.optim.Optimizer.__init__`` funnels every group through here, so this
+        doubles as the construction-time check. See the class docstring for why FP32
+        parameters are required in place of FP32 master weights.
+
+        Validates before calling ``super()`` -- ``Optimizer.add_param_group`` appends the
+        group to ``self.param_groups`` unconditionally, so validating after the call would
+        leave a rejected group registered (with mixed-dtype params `categorize_params` is
+        unaware of) if a caller caught the ``ValueError`` and kept stepping. See
+        :func:`require_fp32_param_group`.
+        """
+        require_fp32_param_group(
+            param_group,
+            "Dion2WithAuxAdamW",
+            "it applies both the DION2 and the AdamW update to the parameter in place in "
+            "FP32 and keeps no master weights",
+        )
+        super().add_param_group(param_group)
 
     def categorize_params(self, model: nn.Module) -> None:
         """
@@ -274,8 +434,8 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         orthogonalizable, self.adamw_params, self.param_to_name = split_orthogonalizable_params(
             model,
             optimizer_param_ids,
-            adamw_module_keywords=self.adamw_module_keywords,
             expert_param_keywords=self.expert_param_keywords,
+            orthogonalize_skip_patterns=self.orthogonalize_skip_patterns,
         )
 
         # Every optimizer param lands in exactly ONE of three disjoint buckets,
@@ -290,14 +450,30 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         self.dion2_params = [p for p in orthogonalizable if p.ndim == 2]
         self.stacked_dion2_params = [p for p in orthogonalizable if p.ndim >= 3]
 
+        self._hyperball_classification_frozen = False
+        self._freeze_shared_expert_gate_up_params()
+        self._freeze_hyperball_params()
+
         # Sort by size for load balancing
         self.dion2_params = sorted(self.dion2_params, key=lambda x: x.numel(), reverse=True)
+
+        # Build gate_up/down pairs for split-expert NS (if requested).
+        self._split_expert_pairs = []
+        self._split_expert_param_ids = set()
+        if self.split_expert_gate_up and self.stacked_dion2_params:
+            self._split_expert_pairs = pair_moe_gate_up_down_params(self.stacked_dion2_params, self.param_to_name)
+            for gate_up_p, down_p in self._split_expert_pairs:
+                self._split_expert_param_ids.add(id(gate_up_p))
+                self._split_expert_param_ids.add(id(down_p))
 
         # Setup distributed from first DTensor param
         self._setup_distributed_from_params()
 
-        # Create batches of world_size params
+        # Create same-shape batches using a per-group width capped by max_dion2_megabatch_width.
         self._create_dion2_batches()
+
+        # Build MoE megabatch plan (K pairs per NS call).
+        self._create_moe_megabatches()
 
         dion2_numel = sum(p.numel() for p in self.dion2_params)
         adamw_numel = sum(p.numel() for p in self.adamw_params)
@@ -307,7 +483,8 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             f"Dion2WithAuxAdamW: {len(self.dion2_params)} Muon params ({dion2_numel:,} elements), "
             f"{len(self.stacked_dion2_params)} stacked-expert params ({stacked_dion2_numel:,} elements), "
             f"{len(self.adamw_params)} AdamW params ({adamw_numel:,} elements), "
-            f"world_size={self._world_size}, {len(self._dion2_batches)} batches"
+            f"world_size={self._world_size}, max_megabatch_width={self.max_dion2_megabatch_width}, "
+            f"{len(self._dion2_batches)} redistribution rounds"
         )
 
         # Log Muon param details
@@ -323,10 +500,6 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             for p in group["params"]:
                 self._param_group_map[id(p)] = group
         self._adamw_param_ids = {id(p) for p in self.adamw_params}
-
-        # NOTE: master weights are intentionally NOT created here. They are
-        # created lazily on the first step() (see _maybe_init_master_weights) so
-        # that a checkpoint resume rebuilds them from the restored params.
 
     def _assert_homogeneous_sharding(self) -> None:
         """Verify every DION2 param shares the first param's mesh and sharding.
@@ -389,45 +562,117 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
 
     def _create_dion2_batches(self) -> None:
         """
-        Group Muon params by GLOBAL shape, then batch within each shape group.
+        Group Muon params by GLOBAL shape and dtype, then batch within each group.
 
         The distributed step (``_process_dion2_batch_distributed``) stacks a batch of
         params into a single DTensor and redistributes it, so the batches must be
         identical ACROSS ranks. Group by the *global* shape (same on every rank), NOT
         the local shard shape -- under uneven sharding the local shard shape differs
-        per rank and would make ranks build inconsistent batches. ``batch_size =
-        world_size`` ensures each rank orthogonalizes exactly one param per batch.
+        per rank and would make ranks build inconsistent batches. Each group uses
+        ``min(ceil(group_size / world_size),
+        max_dion2_megabatch_width)`` matrices per rank. A partial tail uses the
+        smallest effective width that fits it, so its capacity is the nearest
+        multiple of ``world_size`` and each rank still receives complete matrices.
         """
         self._dion2_batches = []
-        batch_size = self._world_size
+        self._split_shared_gate_up_batch_ids = set()
+        self._hyperball_dense_batch_ids = set()
+        self._dense_owner_radii = {}
 
-        # Step 1: Group params by global shape (identical on all ranks).
-        shape_groups: dict[tuple, list[nn.Parameter]] = {}
+        # Step 1: Group by global shape, dtype, NS layout, and update geometry.
+        # Split shared-expert and Hyperball-excluded parameters must each occupy
+        # homogeneous owner batches.
+        shape_groups: dict[tuple[tuple[int, ...], torch.dtype, bool, bool], list[nn.Parameter]] = {}
         for p in self.dion2_params:
-            shape = tuple(p.shape)
-            if shape not in shape_groups:
-                shape_groups[shape] = []
-            shape_groups[shape].append(p)
+            group_key = (
+                tuple(p.shape),
+                p.dtype,
+                self._is_shared_expert_gate_up(p),
+                self._uses_hyperball(p),
+            )
+            if group_key not in shape_groups:
+                shape_groups[group_key] = []
+            shape_groups[group_key].append(p)
 
-        # Step 2: Create batches within each shape group
-        for shape, params in shape_groups.items():
-            for i in range(0, len(params), batch_size):
-                batch = params[i : i + batch_size]
+        # Step 2: Create batches using the independently capped width of each shape group.
+        for params in shape_groups.values():
+            effective_width = self._dion2_group_megabatch_width(len(params))
+            group_capacity = self._world_size * effective_width
+            for i in range(0, len(params), group_capacity):
+                batch = params[i : i + group_capacity]
                 self._dion2_batches.append(batch)
+
+        # Classification is invariant after categorization. Verify the batching
+        # invariant once here, outside the per-step collective path, and cache the
+        # split status on the batch object itself.
+        for batch in self._dion2_batches:
+            split_shared_gate_up = self._is_shared_expert_gate_up(batch[0])
+            if any(self._is_shared_expert_gate_up(p) != split_shared_gate_up for p in batch[1:]):
+                raise RuntimeError("DION2 dense batch mixed split and unsplit shared-expert gate/up parameters")
+            if split_shared_gate_up:
+                self._split_shared_gate_up_batch_ids.add(id(batch))
+            uses_hyperball = self._uses_hyperball(batch[0])
+            if any(self._uses_hyperball(p) != uses_hyperball for p in batch[1:]):
+                raise RuntimeError("DION2 dense batch mixed Hyperball and vanilla-DION2 parameters")
+            if uses_hyperball:
+                self._hyperball_dense_batch_ids.add(id(batch))
 
         # Log batch info
         num_shape_groups = len(shape_groups)
         num_batches = len(self._dion2_batches)
         if self._dion2_batches:
             # Count batches that need padding
-            padded_batches = sum(1 for b in self._dion2_batches if len(b) < batch_size)
+            padded_batches = sum(1 for batch in self._dion2_batches if len(batch) % self._world_size != 0)
             log.info(
                 f"DION2: {len(self.dion2_params)} params grouped into {num_shape_groups} shape groups, "
-                f"{num_batches} batches (world_size={batch_size}, {padded_batches} need padding)"
+                f"{num_batches} redistribution rounds (world_size={self._world_size}, "
+                f"max_megabatch_width={self.max_dion2_megabatch_width}, "
+                f"{padded_batches} need padding)"
             )
             # Log shape group details
-            for shape, params in shape_groups.items():
-                log.info(f"  Shape {shape}: {len(params)} params")
+            for (shape, dtype, split_shared_gate_up, uses_hyperball), params in shape_groups.items():
+                natural_width = math.ceil(len(params) / self._world_size)
+                effective_width = self._dion2_group_megabatch_width(len(params))
+                group_capacity = self._world_size * effective_width
+                rounds = math.ceil(len(params) / group_capacity)
+                padded_slots = (-len(params)) % self._world_size
+                log.info(
+                    f"  Shape {shape}, dtype={dtype}, split_shared_gate_up={split_shared_gate_up}: "
+                    f"hyperball={uses_hyperball}: {len(params)} params, "
+                    f"natural_width={natural_width}, effective_width={effective_width}, "
+                    f"capacity={group_capacity}, {rounds} rounds, {padded_slots} padded slots"
+                )
+
+    def _dion2_group_megabatch_width(self, group_size: int) -> int:
+        """Return the independently capped per-rank width for one shape group."""
+        if group_size < 1:
+            raise ValueError(f"DION2 shape group size must be positive, got {group_size}")
+        return min(math.ceil(group_size / self._world_size), self.max_dion2_megabatch_width)
+
+    def _effective_dion2_batch_width(self, actual_batch_size: int) -> int:
+        """Return the smallest per-rank matrix count that can fit a dense batch."""
+        max_batch_size = self._world_size * self.max_dion2_megabatch_width
+        if actual_batch_size < 1 or actual_batch_size > max_batch_size:
+            raise ValueError(f"DION2 batch size must be in [1, {max_batch_size}], got {actual_batch_size}")
+        return math.ceil(actual_batch_size / self._world_size)
+
+    @staticmethod
+    def _validate_redistributed_matrix_shape(
+        local_matrices: torch.Tensor,
+        effective_width: int,
+        expected_matrix_shape: tuple[int, ...],
+    ) -> None:
+        """Verify that redistribution produced complete logical matrices."""
+        if local_matrices.shape[0] != effective_width:
+            raise RuntimeError(
+                f"DION2 expected {effective_width} full matrices per rank after redistribution, "
+                f"got local shape {tuple(local_matrices.shape)}"
+            )
+        if tuple(local_matrices.shape[1:]) != expected_matrix_shape:
+            raise RuntimeError(
+                f"DION2 expected full matrix shape {expected_matrix_shape} after redistribution, "
+                f"got local shape {tuple(local_matrices.shape)}"
+            )
 
     def _base_lr_for(self, p: nn.Parameter) -> float | torch.Tensor:
         """Per-group base learning rate for ``p`` (honors lr_multipliers)."""
@@ -437,54 +682,352 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         """Per-group weight decay for ``p`` (honors disable_weight_decay_for_1d_params)."""
         return self._param_group_map[id(p)]["weight_decay"]
 
+    def _uses_hyperball(self, p: nn.Parameter) -> bool:
+        """Return whether a DION2-routed parameter receives Hyperball wrapping."""
+        # Optimizer objects created by older code do not carry the Hyperball
+        # attributes. Treat their missing flag as the original vanilla-DION2 mode.
+        if not getattr(self, "dion2_hyperball", False):
+            return False
+        if not self._hyperball_classification_frozen:
+            self._freeze_hyperball_params()
+        return id(p) in self._hyperball_param_ids
+
+    def _freeze_hyperball_params(self) -> None:
+        """Resolve regex-based Hyperball eligibility once, outside optimizer steps."""
+        if self._hyperball_classification_frozen:
+            return
+        candidates = (*self.dion2_params, *self.stacked_dion2_params)
+        if self.dion2_hyperball:
+            self._hyperball_param_ids = {
+                id(p)
+                for p in candidates
+                if not any(pattern.search(self.param_to_name.get(p, "")) for pattern in self._dion2_hyperball_skip_res)
+            }
+        else:
+            self._hyperball_param_ids = set()
+        self._hyperball_classification_frozen = True
+
+    def _dion2_wd_for(self, p: nn.Parameter) -> float:
+        """Return DION2-side weight decay, disabled for Hyperball parameters."""
+        return 0.0 if self._uses_hyperball(p) else self._wd_for(p)
+
     def _get_adjusted_lr(self, param_shape: tuple[int, ...], base_lr: float | torch.Tensor) -> float | torch.Tensor:
-        """Compute adjusted learning rate based on parameter matrix size and the
-        owning param-group's base lr."""
-        A, B = param_shape[:2]
-        adjusted_ratio = self.muon_lr_scale * math.sqrt(max(A, B))
-        return base_lr * adjusted_ratio
+        """Return vanilla DION2 scaling for the generic expert-helper fallback.
 
-    def _maybe_init_master_weights(self) -> None:
-        """Create FP32 master weights on first use (FusedAdam-style lazy init)."""
-        if self.master_weights and not self._masters_initialized:
-            self._create_master_weights()
-
-    def _create_master_weights(self) -> None:
+        Live DION2 expert updates use ``_get_adjusted_lr_for_param`` below. This
+        shape-only callback must not infer per-parameter Hyperball eligibility
+        from the optimizer-wide flag.
         """
-        Create FP32 master weight copies for mixed-precision training stability.
+        return base_lr * self._get_adjusted_lr_ratio(param_shape, use_hyperball=False)  # [] when base_lr is a tensor
 
-        Creates param_groups_master (for LowPrecisionCallback compatibility) and
-        indexed lists for efficient lookup during DION2/AdamW steps.
+    def _get_adjusted_lr_for_param(
+        self,
+        p: nn.Parameter,
+        param_shape: tuple[int, ...],
+        base_lr: float | torch.Tensor,
+    ) -> float | torch.Tensor:
+        """Return the adjusted LR for one potentially Hyperball-excluded matrix."""
+        return base_lr * self._get_adjusted_lr_ratio(param_shape, use_hyperball=self._uses_hyperball(p))
+
+    def _get_adjusted_lr_ratio(self, param_shape: tuple[int, ...], *, use_hyperball: bool) -> float:
+        """Compute the shape-dependent scalar applied to the base learning rate.
+
+        Memoized: this depends only on the shape and ``muon_lr_scale``, both fixed for
+        the run, but the MoE megabatch path asks for it once per matrix per step.
         """
-        # Create param_groups_master mirroring param_groups (like FusedAdam)
-        # This enables LowPrecisionCallback to copy masters -> params periodically
-        self.param_groups_master = []
-        for pg in self.param_groups:
-            param_list = pg["params"]
-            self.param_groups_master.append(
-                {
-                    "params": [p.clone().detach().float() if self.master_weights else None for p in param_list],
-                }
+        cache_key = (param_shape, use_hyperball)
+        ratio = self._adjusted_lr_ratios.get(cache_key)
+        if ratio is None:
+            if use_hyperball and not self.dion2_hyperball_exact_lr_conversion:
+                # Hyperball normalizes the DION2 direction to the fixed parameter
+                # radius, so its group LR is already the complete step-size coefficient.
+                ratio = 1.0
+            else:
+                A, B = param_shape[:2]
+                ratio = self.muon_lr_scale * math.sqrt(max(A, B))
+            self._adjusted_lr_ratios[cache_key] = ratio
+        return ratio
+
+    def _local_dion2_weight(self, p: nn.Parameter) -> torch.Tensor:
+        """Return the local FP32 weight used by DION2H."""
+        return get_local_tensor_if_DTensor(p)
+
+    def _dense_local_logical_sumsq(self, p: nn.Parameter) -> torch.Tensor:
+        """Return local squared-norm contributions for one or two logical matrices."""
+        local_weight = self._local_dion2_weight(p).float()
+        if not self._is_shared_expert_gate_up(p):
+            return local_weight.square().sum().reshape(1)
+
+        logical_rows = p.shape[0] // 2
+        if not isinstance(p, DTensor) or self._world_size == 1 or self._shard_tensor_dim != 0:
+            return torch.stack([half.square().sum() for half in local_weight.chunk(2, dim=0)])
+
+        # Shard(0) follows torch.chunk semantics: every non-tail shard has the
+        # ceiling chunk size, while the final non-empty shard may be shorter.
+        # Intersect this rank's global row interval with each logical [I,H] half
+        # without materializing the full fused [2I,H] matrix.
+        chunk_rows = math.ceil(p.shape[0] / self._world_size)
+        local_start = min(p.shape[0], self._device_rank * chunk_rows)
+        local_end = local_start + local_weight.shape[0]
+        contributions = []
+        for logical_start, logical_end in ((0, logical_rows), (logical_rows, 2 * logical_rows)):
+            owned_start = max(local_start, logical_start)
+            owned_end = min(local_end, logical_end)
+            if owned_start >= owned_end:
+                contributions.append(local_weight.new_zeros(()))
+            else:
+                contributions.append(local_weight[owned_start - local_start : owned_end - local_start].square().sum())
+        return torch.stack(contributions)
+
+    def _dense_hyperball_radius(self, p: nn.Parameter) -> torch.Tensor:
+        """Return and validate the radius state for a dense logical matrix."""
+        radius = self._hyperball_radius(p)
+        expected_shape = (2,) if self._is_shared_expert_gate_up(p) else ()
+        if tuple(radius.shape) != expected_shape:
+            name = self.param_to_name.get(p, "unknown")
+            raise ValueError(
+                f"DION2H checkpoint radius shape {tuple(radius.shape)} is incompatible with dense "
+                f"parameter '{name}'; expected {expected_shape}. Split shared-expert gate/up "
+                "radii cannot be recovered from a legacy combined radius."
+            )
+        return radius
+
+    def _maybe_init_hyperball_radii(self) -> None:
+        """Initialize fixed FP32 Frobenius radii from pre-update weights.
+
+        Dense DTensor radii are global logical-matrix norms, computed in one
+        vector all-reduce over the FSDP shard group. Stacked experts are sharded
+        only on the expert axis, so every local expert matrix is complete and its
+        radius is communication-free. Existing checkpointed radii are preserved.
+        """
+        if not getattr(self, "dion2_hyperball", False):
+            return
+
+        missing_dense = [
+            p for p in self.dion2_params if self._uses_hyperball(p) and "hyperball_radius" not in self.state[p]
+        ]
+        if missing_dense:
+            logical_counts = [2 if self._is_shared_expert_gate_up(p) else 1 for p in missing_dense]
+            local_sumsq = torch.cat([self._dense_local_logical_sumsq(p) for p in missing_dense])
+            if isinstance(missing_dense[0], DTensor) and self._world_size > 1:
+                if self._process_group is None:
+                    raise RuntimeError("DION2H global radius initialization requires the FSDP shard process group")
+                dist.all_reduce(local_sumsq, op=dist.ReduceOp.SUM, group=self._process_group)
+            radii = local_sumsq.sqrt()
+            if torch.any(radii == 0).item():
+                raise ValueError("DION2H requires non-zero initial dense logical-matrix norms; found zero radius")
+            offset = 0
+            for p, logical_count in zip(missing_dense, logical_counts, strict=True):
+                param_radii = radii[offset : offset + logical_count]
+                offset += logical_count
+                if logical_count == 1:
+                    param_radii = param_radii[0]
+                self.state[p]["hyperball_radius"] = param_radii.detach().float().clone()
+
+            # Direct-mode owner radii depend on initialized/checkpointed state.
+            self._dense_owner_radii.clear()
+
+        for p in self.stacked_dion2_params:
+            if not self._uses_hyperball(p):
+                continue
+            state = self.state[p]
+            if "hyperball_radius" in state:
+                continue
+            local_weight = self._local_dion2_weight(p)
+            is_split_gate_up = (
+                self.split_expert_gate_up
+                and id(p) in self._split_expert_param_ids
+                and "gate_up_proj" in self.param_to_name.get(p, "")
+            )
+            if is_split_gate_up:
+                gate_weight, up_weight = local_weight.float().chunk(2, dim=-1)
+                radii = torch.stack(
+                    [gate_weight.norm(dim=(-2, -1)), up_weight.norm(dim=(-2, -1))],
+                    dim=-1,
+                )
+            else:
+                radii = local_weight.float().norm(dim=(-2, -1))
+            if torch.any(radii == 0).item():
+                zero_experts = torch.nonzero(radii == 0, as_tuple=False).tolist()
+                name = self.param_to_name.get(p, "unknown")
+                raise ValueError(
+                    f"DION2H requires non-zero initial expert-matrix norms; "
+                    f"zero radius for '{name}' local logical matrix indices {zero_experts}"
+                )
+            radii = radii.detach().float().clone()
+            if isinstance(p, DTensor):
+                # The logical radius state has one value per global expert. Keep
+                # the expert-axis sharding metadata so distributed checkpointing
+                # saves/reshards distinct rank-local radii instead of mistaking
+                # them for replicated [local_E] optimizer state.
+                radius_shape = torch.Size([p.shape[0], 2]) if is_split_gate_up else torch.Size([p.shape[0]])
+                radius_stride = (2, 1) if is_split_gate_up else (1,)
+                state["hyperball_radius"] = DTensor.from_local(
+                    radii,
+                    device_mesh=p.device_mesh,
+                    placements=p.placements,
+                    run_check=False,
+                    shape=radius_shape,
+                    stride=radius_stride,
+                )
+            else:
+                state["hyperball_radius"] = radii
+
+    def _hyperball_radius(self, p: nn.Parameter) -> torch.Tensor:
+        """Return the local FP32 radius tensor for a DION2H parameter."""
+        radius = self.state[p].get("hyperball_radius")
+        if radius is None:
+            raise RuntimeError("DION2H radius was not initialized before the optimizer update")
+        return get_local_tensor_if_DTensor(radius).float()
+
+    def _stacked_hyperball_radius(self, p: nn.Parameter, logical_index: int | None) -> torch.Tensor:
+        """Return per-expert radii for one stacked logical matrix."""
+        radii = self._hyperball_radius(p)
+        if logical_index is None:
+            if radii.ndim != 1:
+                name = self.param_to_name.get(p, "unknown")
+                raise ValueError(
+                    f"DION2H checkpoint radius shape {tuple(radii.shape)} is incompatible with "
+                    f"unsplit expert parameter '{name}'; expected [local_experts]"
+                )
+            return radii
+        if radii.ndim != 2 or radii.shape[-1] != 2:
+            name = self.param_to_name.get(p, "unknown")
+            raise ValueError(
+                f"DION2H checkpoint radius shape {tuple(radii.shape)} is incompatible with split "
+                f"gate/up parameter '{name}'; expected [local_experts, 2]. Resume with "
+                f"split_expert_gate_up=False or intentionally reinitialize optimizer radii."
+            )
+        return radii[:, logical_index]
+
+    def _normalize_hyperball_update(
+        self,
+        update: torch.Tensor,
+        radius: torch.Tensor,
+        norm_dims: tuple[int, ...],
+    ) -> torch.Tensor:
+        """Return the FP32 Hyperball update in direct or exact DION2 LR units.
+
+        Direct-angular mode targets Frobenius norm ``R``. Exact conversion preserves
+        the actual Newton-Schulz output magnitude; the caller applies vanilla DION2's
+        ``muon_lr_scale * sqrt(max(M,N))`` LR.
+        The auxiliary AdamW LR is unchanged in every mode.
+        """
+        update_fp32 = update.float()
+        if self.dion2_hyperball_exact_lr_conversion:
+            return update_fp32
+        update_norm = update_fp32.norm(dim=norm_dims, keepdim=True).clamp_min(self.hyperball_eps)
+        radius_shape = tuple(radius.shape) + (1,) * len(norm_dims)
+        target_norm = radius
+        return update_fp32 * (target_norm.reshape(radius_shape) / update_norm)
+
+    def _normalize_dense_hyperball_update(
+        self,
+        update: torch.Tensor,
+        radius: torch.Tensor,
+        *,
+        split_shared_gate_up: bool,
+    ) -> torch.Tensor:
+        """Normalize dense direct-mode updates per logical matrix."""
+        if not split_shared_gate_up:
+            return self._normalize_hyperball_update(update, radius, (-2, -1))
+        logical_shape = (*update.shape[:-2], 2, update.shape[-2] // 2, update.shape[-1])
+        logical_update = update.reshape(logical_shape)
+        return self._normalize_hyperball_update(logical_update, radius, (-2, -1)).reshape_as(update)
+
+    def _scale_dense_hyperball_weight(
+        self,
+        p: nn.Parameter,
+        local_weight: torch.Tensor,
+        radii: torch.Tensor,
+        global_norms: torch.Tensor,
+    ) -> None:
+        """Scale one local dense shard to one or two fixed global radii."""
+        factors = radii / global_norms
+        if not self._is_shared_expert_gate_up(p):
+            local_weight.mul_(factors)
+            return
+        if not isinstance(p, DTensor) or self._world_size == 1 or self._shard_tensor_dim != 0:
+            logical_weight = local_weight.reshape(2, p.shape[0] // 2, local_weight.shape[-1])
+            logical_weight.mul_(factors.view(2, 1, 1))
+            return
+
+        logical_rows = p.shape[0] // 2
+        chunk_rows = math.ceil(p.shape[0] / self._world_size)
+        local_start = min(p.shape[0], self._device_rank * chunk_rows)
+        local_end = local_start + local_weight.shape[0]
+        for logical_index, (logical_start, logical_end) in enumerate(
+            ((0, logical_rows), (logical_rows, 2 * logical_rows))
+        ):
+            owned_start = max(local_start, logical_start)
+            owned_end = min(local_end, logical_end)
+            if owned_start < owned_end:
+                local_weight[owned_start - local_start : owned_end - local_start].mul_(factors[logical_index])
+
+    def _dense_owner_radii_for_batch(
+        self,
+        batch: list[nn.Parameter],
+        batch_capacity: int,
+        effective_width: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Return cached radii for the complete matrices owned by this NS rank."""
+        batch_id = id(batch)
+        cached = self._dense_owner_radii.get(batch_id)
+        if cached is not None:
+            return cached
+        radii = [self._dense_hyperball_radius(p).to(device=device) for p in batch]
+        zero_radius = torch.zeros_like(radii[0], device=device)
+        radii.extend(zero_radius for _ in range(batch_capacity - len(batch)))
+        all_radii = torch.stack(radii)
+        owner_start = self._device_rank * effective_width
+        owner_radii = all_radii[owner_start : owner_start + effective_width]
+        self._dense_owner_radii[batch_id] = owner_radii
+        return owner_radii
+
+    def _stacked_hyperball_radius_or_none(
+        self,
+        p: nn.Parameter,
+        logical_index: int | None,
+    ) -> torch.Tensor | None:
+        """Return local logical radii, or ``None`` for vanilla-DION2 exclusions."""
+        if not self._uses_hyperball(p):
+            return None
+        return self._stacked_hyperball_radius(p, logical_index)
+
+    def _matches_shared_expert_gate_up_name(self, p: nn.Parameter) -> bool:
+        """Whether ``p`` has the configured shared-expert gate/up name."""
+        if not self.split_expert_gate_up:
+            return False
+        name_parts = self.param_to_name.get(p, "").split(".")
+        return name_parts[-3:] == ["shared_expert", "gate_up_proj", "weight"]
+
+    def _freeze_shared_expert_gate_up_params(self) -> None:
+        """Resolve name-based shared-expert classification once at setup time."""
+        shared_expert_gate_up_params = [p for p in self.dion2_params if self._matches_shared_expert_gate_up_name(p)]
+        self._shared_expert_gate_up_param_ids = {id(p) for p in shared_expert_gate_up_params}
+        for p in shared_expert_gate_up_params:
+            self._validate_shared_expert_gate_up_shape(p)
+            log.info(f"DION2 split shared-expert gate/up parameter: {self.param_to_name[p]} shape={tuple(p.shape)}")
+
+    def _is_shared_expert_gate_up(self, p: nn.Parameter) -> bool:
+        """Whether ``p`` was classified as a fused shared-expert gate/up projection."""
+        return id(p) in self._shared_expert_gate_up_param_ids
+
+    def _validate_shared_expert_gate_up_shape(self, p: nn.Parameter) -> None:
+        """Validate the physical [2I,H] layout required for virtual splitting."""
+        if p.ndim != 2 or p.shape[0] % 2 != 0:
+            name = self.param_to_name.get(p, "unknown")
+            raise ValueError(
+                f"split_expert_gate_up expected shared expert '{name}' to have shape [2I,H], got {tuple(p.shape)}"
             )
 
-        # Build param_id -> master mapping for efficient lookup
-        self._param_to_master: dict[int, torch.Tensor] = {}
-        for group, group_master in zip(self.param_groups, self.param_groups_master):
-            for p, p_master in zip(group["params"], group_master["params"]):
-                if p_master is not None:
-                    self._param_to_master[id(p)] = p_master
-
-        # Create indexed lists for DION2/AdamW step() methods
-        self._dion2_masters = [self._param_to_master[id(p)] for p in self.dion2_params]
-        self._adamw_masters = [self._param_to_master[id(p)] for p in self.adamw_params]
-
-        muon_master_numel = sum(m.numel() for m in self._dion2_masters)
-        adamw_master_numel = sum(m.numel() for m in self._adamw_masters)
-        log.info(
-            f"Created FP32 master weights: {len(self._dion2_masters)} DION2 ({muon_master_numel:,} elements), "
-            f"{len(self._adamw_masters)} AdamW ({adamw_master_numel:,} elements)"
-        )
-        self._masters_initialized = True
+    def _get_adjusted_lr_ratio_for_param(self, p: nn.Parameter) -> float:
+        """Return LR scaling using a shared gate/up half's logical shape."""
+        shape = tuple(p.shape)
+        if self._is_shared_expert_gate_up(p):
+            shape = (shape[0] // 2, shape[1])
+        return self._get_adjusted_lr_ratio(shape, use_hyperball=self._uses_hyperball(p))
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -494,10 +1037,8 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
 
-        # Lazily build FP32 master weights from the current (possibly
-        # checkpoint-restored) params before the first update.
-        self._maybe_init_master_weights()
-
+        # Initialize DION2H radii from restored FP32 weights before any update.
+        self._maybe_init_hyperball_radii()
         # Params are split into three disjoint buckets at init (see
         # categorize_params) and each is updated by a different function below:
         #   1. self.dion2_params    (dense 2D linears)     -> _step_dion2
@@ -519,96 +1060,62 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         return loss
 
     def _step_stacked_dion2(self) -> None:
-        """Orthogonalize stacked MoE expert params, one expert slice at a time.
+        """Orthogonalize stacked MoE expert params via step_stacked_expert_params.
 
-        Each param has shape ``[E, M, N]`` (E experts, each an M x N matrix). Under
-        FSDP2 these are sharded on the expert dim (dim 0), so every rank holds whole
-        expert matrices -- Newton-Schulz is therefore fully local (no all-to-all),
-        and is batched across the local experts via ``zeropower_via_newtonschulz5_batched``.
+        Dispatches to split-expert or megabatch path when ``split_expert_gate_up``
+        is True; falls back to the historical whole-param per-expert NS otherwise.
 
-        NOTE (sharding assumption): the "no communication" property relies on the
-        expert tensor being sharded on dim 0 (the expert axis). This holds for the
-        FSDP2 ``fully_shard`` path used by LLM/VFM here, because FSDP2 shards every
-        parameter on dim 0. It is NOT guaranteed in general -- e.g. tensor/expert
-        parallelism could shard *within* an expert matrix (dim 1/2). That case is
-        unsupported and is rejected by the placement check below (fails loudly
-        rather than silently computing a wrong update); supporting it would require
-        a per-expert gather. The assumption was not exhaustively audited against
-        every parallelization config, which is exactly why it is enforced here.
+        See :func:`step_stacked_expert_params` for the full dispatch logic.
         """
-        for p in self.stacked_dion2_params:
-            if p.grad is None:
-                continue
+        if not self.stacked_dion2_params:
+            return
 
-            # Validate sharding: only the expert axis (tensor dim 0) may be sharded.
-            if isinstance(p, DTensor):
-                for placement in p.placements:
-                    if placement.is_shard() and placement.dim != 0:
-                        raise NotImplementedError(
-                            "Stacked-expert orthogonalization requires sharding on the expert "
-                            f"dim (0); got placement {placement} for "
-                            f"'{self.param_to_name.get(p, 'unknown')}'."
-                        )
+        moe_megabatches = self._moe_megabatches if self.split_expert_gate_up else None
+        uses_hyperball = getattr(self, "dion2_hyperball", False)
 
-            local_grad = get_local_tensor_if_DTensor(p.grad)
-            local_param = get_local_tensor_if_DTensor(p)
-            if local_grad.ndim != 3:
-                raise NotImplementedError(
-                    f"Stacked-expert orthogonalization supports 3D params [E, M, N]; "
-                    f"got shape {tuple(local_grad.shape)} for '{self.param_to_name.get(p, 'unknown')}'."
-                )
+        step_stacked_expert_params(
+            self.stacked_dion2_params,
+            self._split_expert_pairs,
+            self._split_expert_param_ids,
+            optimizer_state=self.state,
+            param_to_name=self.param_to_name,
+            # No FP32 masters: this optimizer's params are already FP32 and are updated in
+            # place (see the class docstring), so the helper's master path is unused and it
+            # writes the update straight into the parameter.
+            param_to_master={},
+            master_weights=False,
+            momentum=self.muon_momentum,
+            nesterov=self.nesterov,
+            ns_steps=self.ns_steps,
+            batch_split_expert_ns=self.batch_split_expert_ns,
+            base_lr_for=self._base_lr_for,
+            weight_decay_for=self._dion2_wd_for,
+            adjusted_lr_for=self._get_adjusted_lr,
+            adjusted_lr_for_param=self._get_adjusted_lr_for_param,
+            moe_megabatches=moe_megabatches,
+            profile_phases=self.dion2_profile_phases,
+            hyperball_radius_for=self._stacked_hyperball_radius_or_none if uses_hyperball else None,
+            normalize_hyperball_updates=(uses_hyperball and not self.dion2_hyperball_exact_lr_conversion),
+            hyperball_eps=getattr(self, "hyperball_eps", 1e-8),
+        )
 
-            state = self.state[p]
-            if len(state) == 0:
-                state["momentum_buffer"] = torch.zeros_like(p).float()
-
-            # Per-expert masked momentum + Nesterov (element-wise over [E, M, N]).
-            # Active experts follow the standard mu*M + G recurrence; inactive
-            # experts (no gradient this step) keep their momentum frozen. ``active``
-            # ([E] bool) is used below to zero the update and skip weight decay for
-            # inactive experts -- required because Newton-Schulz would otherwise
-            # renormalize their stale momentum into a full-strength spurious update.
-            pre_ns, active = compute_pre_ns_update_moe_expert(
-                local_grad,
-                get_local_tensor_if_DTensor(state["momentum_buffer"]),
-                momentum=self.muon_momentum,
-                nesterov=self.nesterov,
-            )
-
-            # Batched Newton-Schulz over the local experts, then zero the update for
-            # inactive experts (their NS result is a bogus unit-norm matrix).
-            ortho = zeropower_via_newtonschulz5_batched(pre_ns, steps=self.ns_steps)
-            ortho = ortho * active.view(-1, 1, 1).to(ortho.dtype)
-
-            # LR scaling uses the per-expert matrix shape (M, N), shared across experts.
-            base_lr = self._base_lr_for(p)
-            wd = self._wd_for(p)
-            adjusted_lr = self._get_adjusted_lr(tuple(p.shape[-2:]), base_lr)
-
-            # Per-expert weight-decay factor: (1 - base_lr*wd) for active experts,
-            # 1.0 (no decay) for inactive ones. Combined with the zeroed update
-            # above, inactive experts are left completely untouched.
-            if self.master_weights:
-                master = get_local_tensor_if_DTensor(self._param_to_master[id(p)])
-                a_wd = active.view(-1, 1, 1).to(master.dtype)
-                master.mul_(1 - a_wd * (base_lr * wd))
-                master.add_(ortho.float() * (-adjusted_lr))
-                local_param.copy_(master)
-            else:
-                a_wd = active.view(-1, 1, 1).to(local_param.dtype)
-                local_param.mul_(1 - a_wd * (base_lr * wd))
-                local_param.add_(ortho.to(local_param.dtype) * (-adjusted_lr))
+    def _create_moe_megabatches(self) -> None:
+        """Group split expert pairs into K-layer NS batches (see
+        :func:`create_moe_megabatches`)."""
+        self._moe_megabatches = create_moe_megabatches(
+            self._split_expert_pairs, self._world_size, self.max_moe_expert_ns_matrices
+        )
 
     def _step_dion2(self) -> None:
         """
         DION2 step with all-to-all distributed Newton-Schulz.
 
-        For each batch of world_size params:
+        For each batch of world_size * K params:
         1. Compute momentum + select submatrix on local shards
         2. All-to-all to redistribute shards (each rank gets full submatrix for its param)
-        3. Newton-Schulz on full submatrix (each rank does different param)
+        3. Newton-Schulz on K full submatrices per rank (2-D specialization for K=1)
         4. All-to-all to scatter results back
-        5. Apply weight decay and update (to FP32 master if enabled)
+        5. Apply weight decay and update (in place, in FP32, on the param)
         """
         if not self.dion2_params:
             return
@@ -616,26 +1123,182 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         for batch in self._dion2_batches:
             self._process_dion2_batch(batch)
 
+        # Single-device batches retract immediately after their trial update. The
+        # distributed path first applies every returned shard, then retracts all
+        # active logical matrices with one batched global-norm collective.
+        if (
+            getattr(self, "dion2_hyperball", False)
+            and isinstance(self.dion2_params[0], DTensor)
+            and self._world_size > 1
+        ):
+            self._retract_dense_hyperball_params()
+
+    def _retract_dense_hyperball_params(self) -> None:
+        """Retract active sharded dense matrices to their fixed global radii."""
+        active_params = [p for p in self.dion2_params if p.grad is not None and self._uses_hyperball(p)]
+        if not active_params:
+            return
+        if self._process_group is None:
+            raise RuntimeError("DION2H dense retraction requires the FSDP shard process group")
+
+        local_weights = [self._local_dion2_weight(p) for p in active_params]
+        logical_counts = [2 if self._is_shared_expert_gate_up(p) else 1 for p in active_params]
+        local_sumsq = torch.cat([self._dense_local_logical_sumsq(p) for p in active_params])
+        dist.all_reduce(local_sumsq, op=dist.ReduceOp.SUM, group=self._process_group)
+        global_norms = local_sumsq.sqrt().clamp_min(self.hyperball_eps)
+
+        offset = 0
+        for p, local_weight, logical_count in zip(active_params, local_weights, logical_counts, strict=True):
+            param_norms = global_norms[offset : offset + logical_count]
+            offset += logical_count
+            if logical_count == 1:
+                param_norms = param_norms[0]
+            self._scale_dense_hyperball_weight(p, local_weight, self._dense_hyperball_radius(p), param_norms)
+
+    def _run_dion2_phase(
+        self,
+        name: str,
+        callback: Callable[_Dion2PhaseArgs, _Dion2PhaseResult],
+        *args: _Dion2PhaseArgs.args,
+        **kwargs: _Dion2PhaseArgs.kwargs,
+    ) -> _Dion2PhaseResult:
+        """Run one optimizer phase, adding profiler and NVTX ranges only when requested."""
+        if not self.dion2_profile_phases:
+            return callback(*args, **kwargs)
+        with torch.profiler.record_function(name), torch.cuda.nvtx.range(name):
+            return callback(*args, **kwargs)
+
+    def _dion2_orthogonalize(self, matrices: torch.Tensor) -> torch.Tensor:  # matrices/returns: [K,M,N]
+        if matrices.shape[0] == 1:
+            ortho = zeropower_via_newtonschulz5(matrices[0], steps=self.ns_steps)  # [M,N]
+            return ortho.unsqueeze(0)  # [1,M,N]
+        return zeropower_via_newtonschulz5_batched(matrices, steps=self.ns_steps)  # [K,M,N]
+
+    def _dion2_orthogonalize_dense_batch(
+        self,
+        matrices: torch.Tensor,
+        *,
+        split_shared_gate_up: bool,
+    ) -> torch.Tensor:  # matrices/returns: [K,M,N]
+        """Orthogonalize reconstructed dense matrices, virtually splitting shared gate/up."""
+        if not split_shared_gate_up:
+            return self._dion2_orthogonalize(matrices)
+        if matrices.ndim != 3 or matrices.shape[1] % 2 != 0:
+            raise ValueError(
+                "split_expert_gate_up expected reconstructed shared-expert matrices with shape [K,2I,H], "
+                f"got {tuple(matrices.shape)}"
+            )
+        batch_size, fused_rows, hidden_size = matrices.shape
+        logical_matrices = matrices.reshape(batch_size * 2, fused_rows // 2, hidden_size)  # [2K,I,H]
+        logical_ortho = self._dion2_orthogonalize(logical_matrices)  # [2K,I,H]
+        return logical_ortho.reshape(batch_size, fused_rows, hidden_size)  # [K,2I,H]
+
+    def _dion2_pre_ns_updates_and_pack(
+        self,
+        grads: list[torch.Tensor],
+        momentum_buffers: list[torch.Tensor],
+        active_indices: list[int],
+        local_param_shard: torch.Tensor,
+        actual_batch_size: int,
+        batch_capacity: int,
+    ) -> torch.Tensor:  # grads/momentum_buffers/local_param_shard: [M,N] each, returns [S,M,N]
+        """Run and pack local batched pre-NS updates inside one compiled graph."""
+        if any(isinstance(tensor, DTensor) for tensor in (*grads, *momentum_buffers, local_param_shard)):
+            raise TypeError("DION2 compiled pre-NS packing requires plain local tensors, not DTensors")
+        return compute_pre_ns_updates_and_pack(
+            grads,
+            momentum_buffers,
+            active_indices,
+            local_param_shard,
+            actual_batch_size,
+            batch_capacity,
+            momentum=self.muon_momentum,
+            nesterov=self.nesterov,
+            output_dtype=torch.bfloat16,
+        )  # [S,M,N]
+
+    def _dion2_reverse_redistribute(
+        self,
+        ortho_local: torch.Tensor,
+        fwd_placements: list[Placement],
+        back_placements: list[Placement],
+    ) -> DTensor:  # ortho_local: [K,M,N], returns [S,...]
+        if self._device_mesh is None:
+            raise RuntimeError("DION2 distributed processing requires an initialized device mesh")
+        ortho_dt = DTensor.from_local(  # [S,M,N]
+            ortho_local,
+            self._device_mesh,
+            fwd_placements,
+            run_check=False,
+        )
+        return ortho_dt.redistribute(self._device_mesh, back_placements)  # [S,...]
+
+    def _apply_dion2_distributed_updates(
+        self,
+        batch: list[nn.Parameter],
+        actual_batch_size: int,
+        active: list[bool],
+        back_local: torch.Tensor,
+    ) -> None:  # back_local: [S,...]
+        local_params: list[torch.Tensor] = []
+        active_indices: list[int] = []
+        base_lrs: list[float | torch.Tensor] = []
+        weight_decays: list[float] = []
+        adjusted_lr_ratios: list[float] = []
+        for i in range(actual_batch_size):
+            if not active[i]:
+                # No gradient this step: momentum was frozen above; skip weight
+                # decay and the update entirely (matches the reference, which
+                # leaves a None-grad param completely untouched).
+                continue
+            p = batch[i]
+            local_param = p._local_tensor  # local parameter shard
+            base_lr = self._base_lr_for(p)
+            wd = self._dion2_wd_for(p)
+            adjusted_lr_ratio = self._get_adjusted_lr_ratio_for_param(p)
+            local_params.append(local_param)
+            active_indices.append(i)
+            base_lrs.append(base_lr)
+            weight_decays.append(wd)
+            adjusted_lr_ratios.append(adjusted_lr_ratio)
+
+        if not local_params:
+            return
+        _apply_dion2_distributed_updates_compiled(
+            local_params,
+            back_local,
+            active_indices,
+            base_lrs,
+            weight_decays,
+            adjusted_lr_ratios,
+        )
+
     def _process_dion2_batch(self, batch: list[nn.Parameter]) -> None:
         """Process a single batch of params using DION2 all-to-all pattern."""
         world_size = self._world_size
 
-        # Pad batch if needed
         actual_batch_size = len(batch)
-        if actual_batch_size < world_size:
-            # Pad with the last param (will be masked out)
-            padding = [batch[-1]] * (world_size - actual_batch_size)
-            batch = batch + padding
+        split_shared_gate_up = id(batch) in self._split_shared_gate_up_batch_ids
 
         # Check if using DTensor (FSDP)
         is_dtensor = isinstance(batch[0], DTensor)
 
         if is_dtensor and world_size > 1:
-            self._process_dion2_batch_distributed(batch, actual_batch_size)
+            self._process_dion2_batch_distributed(
+                batch,
+                actual_batch_size,
+                split_shared_gate_up=split_shared_gate_up,
+            )
         else:
-            self._process_dion2_batch_single(batch, actual_batch_size)
+            self._process_dion2_batch_single(batch)
 
-    def _process_dion2_batch_distributed(self, batch: list[nn.Parameter], actual_batch_size: int) -> None:
+    def _process_dion2_batch_distributed(
+        self,
+        batch: list[nn.Parameter],
+        actual_batch_size: int,
+        *,
+        split_shared_gate_up: bool,
+    ) -> None:
         """Process a batch via DTensor collectives (the "each rank orthogonalizes one
         whole param" transpose), correct for uneven / non-divisible shard dims.
 
@@ -643,24 +1306,21 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         FSDP2 padded every local shard uniformly -- it does not; ``_local_tensor`` is
         unpadded and uneven), the gather/scatter is expressed through DTensor:
 
-          1. Momentum + Nesterov per param, kept as a DTensor so its shard metadata
-             (including uneven, unpadded local sizes) is preserved.
-          2. ``torch.stack`` the world_size params -> a ``[W, ...]`` DTensor; the shard
-             tensor dim shifts to ``shard_dim + 1``.
+          1. Momentum + Nesterov per param on plain local tensors, then pack the
+             world_size*K local shards into one ``[W*K, ...]`` buffer.
+          2. Wrap the packed buffer as a DTensor with explicit global shape/stride;
+             the original shard tensor dim shifts to ``shard_dim + 1``.
           3. ``redistribute`` so the PARAM axis is sharded on the FSDP shard mesh dim
-             -> each rank owns one whole param (forward all-to-all).
-          4. Newton-Schulz on that whole param (each rank a different one).
+             -> each rank owns K whole params (forward all-to-all).
+          4. Newton-Schulz on those K whole params (2-D specialization for K=1).
           5. ``redistribute`` back to shard the data axis (backward all-to-all),
              unstack, and apply the update to each local shard.
 
         DTensor owns the (possibly uneven) per-rank size bookkeeping, so this is
-        correct regardless of divisibility. This transpose has been validated across
-        even/uneven/partial/bf16/shard-dim configs by the standalone multi-GPU script
-        ``unit_tests/dion2_uneven_shard_dtensor_check.py``.
-
-        TODO(dion2-optionb-unittest): provide a standalone torchrun script into a
-        committed, CI-run multi-GPU unit test (it currently must be launched manually
-        via ``torchrun`` and is not part of the automated suite).
+        correct regardless of divisibility. The four-rank transpose, uneven-shard,
+        padded-batch, BF16, shard-dimension, and empty-local-shard cases are covered
+        by ``dion2_with_aux_adamw_distributed_test.py``. The test owns its
+        worker-process launch so ordinary pytest runs the distributed path.
 
         Submatrix selection (``fraction < 1``) is not supported on this path -- it is
         unused (every config runs fraction=1.0) -- and is rejected up front.
@@ -669,7 +1329,7 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         # well-scoped change: per-param DTensor select (norms via
         # ``pre.abs().sum(sharded_dim).full_tensor()`` -> top-k -> ``index_select``
         # with a Replicate index), error-feedback decay on the momentum buffer, and a
-        # branched apply that reuses ``_apply_submatrix_update[_master]`` (index_add
+        # branched apply that reuses ``_apply_submatrix_update`` (index_add
         # into the selected indices). Deferred for now: every config runs fraction=1.0,
         # so this path is unused and not worth the added complexity yet. Single-device
         # fraction<1 still works via ``_process_dion2_batch_single``.
@@ -681,105 +1341,160 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             )
 
         world_size = self._world_size
-        mesh = self._device_mesh
+        effective_width = self._effective_dion2_batch_width(actual_batch_size)
+        batch_capacity = world_size * effective_width
+        if self._device_mesh is None:
+            raise RuntimeError("DION2 distributed processing requires an initialized device mesh")
         shard_mesh_dim = self._shard_mesh_dim
         shard_dim = self._shard_tensor_dim
-        stack_axis = shard_dim + 1  # torch.stack adds a leading param axis
+        first_param = batch[0]
+        if not isinstance(first_param, DTensor):
+            raise RuntimeError("DION2 distributed processing requires DTensor parameters")
+        expected_param_placement = Shard(shard_dim)
+        if first_param.placements[shard_mesh_dim] != expected_param_placement:
+            raise RuntimeError(
+                f"DION2 expected parameter placement {expected_param_placement} on mesh dim {shard_mesh_dim}, "
+                f"got {first_param.placements}."
+            )
 
-        # Step 1: momentum + Nesterov, kept in DTensor space (metadata preserved).
-        # compute_pre_ns_update does not mutate the gradient, so p.grad is passed
-        # directly; it mutates the (sharded DTensor) momentum buffer in place.
+        # Step 1: momentum + Nesterov on plain local tensors. This keeps DTensor
+        # subclass dispatch outside torch.compile while mutating the local views of
+        # each active sharded momentum buffer in place.
         #
         # None-grad handling: a param with no gradient this step is sat out --
-        # momentum frozen (compute_pre_ns_update NOT called, so no mu-decay) and no
+        # momentum frozen (excluded from the compiled pre-NS update, so no mu-decay) and no
         # update applied (skipped in the apply loop via ``active``). We cannot just
-        # drop the slot: the stack + redistribute all-to-alls are a fixed-size
-        # collective every rank must enter identically, so an inactive slot instead
-        # contributes a zero placeholder (same DTensor sharding/dtype) to keep the
-        # collective shapes uniform. Newton-Schulz on zeros stays finite (norm+1e-7)
+        # drop the slot: the pack + redistribute all-to-alls are a fixed-size
+        # collective every rank must enter identically, so inactive and padding slots
+        # share one zero placeholder before the local stack.
+        # Newton-Schulz on zeros stays finite (norm+1e-7)
         # and the result is discarded on apply. This relies on ``p.grad is None``
         # being identical across ranks -- true for dense params, where a missing grad
         # is structural (an unused param is None on every rank), not data-dependent.
-        pre_ns_list = []
-        active = []
+        active_grads: list[torch.Tensor] = []
+        active_momentum_buffers: list[torch.Tensor] = []
+        active_indices: list[int] = []
+        active: list[bool] = []
         for i in range(actual_batch_size):
             p = batch[i]
             state = self.state[p]
-            if len(state) == 0:
-                state["momentum_buffer"] = torch.zeros_like(p).float()
+            if "momentum_buffer" not in state:
+                state["momentum_buffer"] = torch.zeros_like(p).float()  # [M,N]
             if p.grad is None:
                 active.append(False)
-                pre_ns_list.append(torch.zeros_like(state["momentum_buffer"]).to(torch.bfloat16))
                 continue
             active.append(True)
-            pre_ns = compute_pre_ns_update(
-                p.grad, state["momentum_buffer"], momentum=self.muon_momentum, nesterov=self.nesterov
-            )
-            # Cast to bf16 BEFORE the transpose so the two all-to-alls move bf16 (not
-            # fp32) -- matching the previous path's communication volume. This is
-            # numerically identical: Newton-Schulz casts to bf16 anyway, and bf16
-            # rounding commutes with the reconstruction (round-then-gather ==
-            # gather-then-round elementwise).
-            pre_ns_list.append(pre_ns.to(torch.bfloat16))
+            active_grads.append(get_local_tensor_if_DTensor(p.grad))  # [local_M,N]
+            active_momentum_buffers.append(get_local_tensor_if_DTensor(state["momentum_buffer"]))  # [local_M,N]
+            active_indices.append(i)
 
-        # Pad the param axis up to world_size (mirrors batch padding); the dummy
-        # entries' Newton-Schulz results are discarded on apply.
-        padded = pre_ns_list + [pre_ns_list[-1]] * (world_size - actual_batch_size)
+        local_param_shard = get_local_tensor_if_DTensor(batch[0])  # [local_M,N]
+        packed_local = self._run_dion2_phase(  # [S,local_M,N]
+            "dion2.megabatch.pre_ns",
+            self._dion2_pre_ns_updates_and_pack,
+            active_grads,
+            active_momentum_buffers,
+            active_indices,
+            local_param_shard,
+            actual_batch_size,
+            batch_capacity,
+        )
+        del active_grads, active_momentum_buffers, active_indices, local_param_shard
 
-        # Step 2: stack -> [W, ...]; the shard tensor dim moves to stack_axis.
-        stacked = torch.stack(padded, dim=0)
-        expected = Shard(stack_axis)
-        if stacked.placements[shard_mesh_dim] != expected:
-            raise RuntimeError(
-                f"DION2 expected stacked placement {expected} on mesh dim {shard_mesh_dim}, "
-                f"got {stacked.placements} (torch.stack should shift Shard({shard_dim}) -> "
-                f"Shard({stack_axis}))."
-            )
+        # Step 2: attach DTensor metadata once, after packing. Explicit shape and
+        # stride are required because uneven local shards cannot be inferred when
+        # run_check=False.
+        back_placements: list[Placement] = [
+            Shard(placement.dim + 1) if isinstance(placement, Shard) else placement
+            for placement in first_param.placements
+        ]
+        stacked_global_shape = torch.Size((batch_capacity, *first_param.shape))
+        stacked_meta = torch.empty(stacked_global_shape, device="meta")  # [S,M,N]
+        stacked_global_stride = stacked_meta.stride()
+        del stacked_meta
+        stacked = DTensor.from_local(  # [S,M,N]
+            packed_local,
+            self._device_mesh,
+            back_placements,
+            run_check=False,
+            shape=stacked_global_shape,
+            stride=stacked_global_stride,
+        )
+        del packed_local
 
         # Step 3: forward all-to-all -- shard the PARAM axis on the FSDP shard mesh dim
         # (keep any other mesh-dim placements, e.g. Replicate under HSDP). Each rank
         # then owns one whole param.
         fwd_placements = list(stacked.placements)
         fwd_placements[shard_mesh_dim] = Shard(0)
-        per_matrix = stacked.redistribute(mesh, fwd_placements)
-        full_p = per_matrix.to_local()[0]  # this rank's whole param
+        per_matrix = self._run_dion2_phase(  # [S,M,N]
+            "dion2.megabatch.forward",
+            stacked.redistribute,
+            self._device_mesh,
+            fwd_placements,
+        )
+        local_matrices = per_matrix.to_local()  # [K,M,N]
+        del stacked, per_matrix
+        self._validate_redistributed_matrix_shape(local_matrices, effective_width, tuple(first_param.shape))
 
-        # Step 4: Newton-Schulz on the whole param.
-        ortho_p = zeropower_via_newtonschulz5(full_p, steps=self.ns_steps)
+        # Step 4: Newton-Schulz keeps a unified [K,M,N] interface. The helper
+        # selects the specialized 2-D kernel internally when K=1.
+        ortho_p = self._run_dion2_phase(  # [K,M,N]
+            "dion2.megabatch.ns",
+            self._dion2_orthogonalize_dense_batch,
+            local_matrices,
+            split_shared_gate_up=split_shared_gate_up,
+        )
+        # Optimizers restored from code predating Hyperball do not have the
+        # classification cache. Preserve their vanilla-DION2 behavior without
+        # touching the missing attribute; current Hyperball optimizers still
+        # require and use the cache built by ``_create_dion2_batches``.
+        batch_uses_hyperball = getattr(self, "dion2_hyperball", False) and id(batch) in self._hyperball_dense_batch_ids
+        if batch_uses_hyperball and not self.dion2_hyperball_exact_lr_conversion:
+            # Exact mode preserves the NS output unchanged. Checking it here is
+            # also an optimization: owner-local radii are needed only to
+            # normalize direct-mode updates, so exact mode need not assemble them.
+            # Shard(0) splits the padded W*K parameter axis into contiguous
+            # effective_width chunks, so the shard-local rank selects the radii
+            # corresponding to the complete matrices it owns for NS.
+            owner_radii = self._dense_owner_radii_for_batch(
+                batch,
+                batch_capacity,
+                effective_width,
+                ortho_p.device,
+            )
+            ortho_p = self._normalize_dense_hyperball_update(
+                ortho_p,
+                owner_radii,
+                split_shared_gate_up=split_shared_gate_up,
+            ).to(torch.bfloat16)
+        del local_matrices
 
         # Step 5: backward all-to-all -- re-shard the data axis, then unstack.
-        ortho_dt = DTensor.from_local(ortho_p.unsqueeze(0), mesh, fwd_placements, run_check=False)
-        back = ortho_dt.redistribute(mesh, list(stacked.placements))
-        back_local = back.to_local()  # [W, <local shard on shard_dim>, ...]
+        back = self._run_dion2_phase(  # [S,M,N]
+            "dion2.megabatch.reverse",
+            self._dion2_reverse_redistribute,
+            ortho_p,
+            fwd_placements,
+            back_placements,
+        )
+        del ortho_p
+        back_local = back.to_local()  # [S,<local shard on shard_dim>,...]
+        del back
 
-        # Apply the orthogonalized update to each real param's local shard.
-        for i in range(actual_batch_size):
-            if not active[i]:
-                # No gradient this step: momentum was frozen above; skip weight
-                # decay and the update entirely (matches the reference, which
-                # leaves a None-grad param completely untouched).
-                continue
-            p = batch[i]
-            local_param = p._local_tensor
-            update_local = back_local[i]
-            base_lr = self._base_lr_for(p)
-            wd = self._wd_for(p)
-            adjusted_lr = self._get_adjusted_lr(tuple(p.shape), base_lr)
-            if self.master_weights:
-                master = get_local_tensor_if_DTensor(self._param_to_master[id(p)])
-                master.mul_(1 - base_lr * wd)
-                master.add_(update_local.float() * (-adjusted_lr))
-                local_param.copy_(master)
-            else:
-                local_param.mul_(1 - base_lr * wd)
-                local_param.add_(update_local.to(local_param.dtype) * (-adjusted_lr))
+        self._run_dion2_phase(
+            "dion2.megabatch.apply",
+            self._apply_dion2_distributed_updates,
+            batch,
+            actual_batch_size,
+            active,
+            back_local,
+        )
+        del back_local
 
-    def _process_dion2_batch_single(self, batch: list[nn.Parameter], actual_batch_size: int) -> None:
+    def _process_dion2_batch_single(self, batch: list[nn.Parameter]) -> None:
         """Process batch on single device (no distribution)."""
-        for i, p in enumerate(batch):
-            if i >= actual_batch_size:
-                continue
-
+        for p in batch:
             # No gradient this step -> sit the param out entirely: momentum buffer
             # stays frozen (not created/decayed) and no update is applied. Newton-
             # Schulz renormalizes any nonzero input back to unit norm, so feeding a
@@ -791,9 +1506,10 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
 
             grad = get_local_tensor_if_DTensor(p.grad)
             param = get_local_tensor_if_DTensor(p)
+            uses_hyperball = self._uses_hyperball(p)
 
             state = self.state[p]
-            if len(state) == 0:
+            if "momentum_buffer" not in state:
                 state["momentum_buffer"] = torch.zeros_like(p).float()
 
             mom = get_local_tensor_if_DTensor(state["momentum_buffer"])
@@ -823,25 +1539,37 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
                 mom.add_(grad)
                 submatrix, indices = self._select_submatrix(mom, state, shard_dim=1)
 
-            # Newton-Schulz
-            ortho = zeropower_via_newtonschulz5(submatrix, steps=self.ns_steps)
+            # Newton-Schulz. A fused shared-expert gate/up projection is split
+            # only after its full logical matrix is available on this device.
+            ortho = self._dion2_orthogonalize_dense_batch(
+                submatrix.unsqueeze(0),
+                split_shared_gate_up=self._is_shared_expert_gate_up(p),
+            )[0]
+            if uses_hyperball:
+                ortho = self._normalize_dense_hyperball_update(
+                    ortho,
+                    self._dense_hyperball_radius(p),
+                    split_shared_gate_up=self._is_shared_expert_gate_up(p),
+                )
 
             # Get adjusted LR / wd from the owning param-group.
             base_lr = self._base_lr_for(p)
-            wd = self._wd_for(p)
-            adjusted_lr = self._get_adjusted_lr(p.shape, base_lr)
+            wd = self._dion2_wd_for(p)
+            adjusted_lr = base_lr * self._get_adjusted_lr_ratio_for_param(p)
 
-            if self.master_weights:
-                # Update FP32 master, then write the param directly inside
-                # _apply_submatrix_update_master.
-                master = get_local_tensor_if_DTensor(self._param_to_master[id(p)])
-                master.mul_(1 - base_lr * wd)
-                self._apply_submatrix_update_master(master, param, ortho, indices, adjusted_lr, select_dim=-2)
-            else:
-                # Apply weight decay
-                param.mul_(1 - base_lr * wd)
-                # Apply update to selected indices
-                self._apply_submatrix_update(param, ortho, indices, adjusted_lr, select_dim=-2)
+            # Apply weight decay and update directly to the FP32 parameter.
+            param.mul_(1 - base_lr * wd)
+            self._apply_submatrix_update(param, ortho, indices, adjusted_lr, select_dim=-2)
+            if uses_hyperball:
+                trial_norms = self._dense_local_logical_sumsq(p).sqrt().clamp_min(self.hyperball_eps)
+                if not self._is_shared_expert_gate_up(p):
+                    trial_norms = trial_norms[0]
+                self._scale_dense_hyperball_weight(
+                    p,
+                    param,
+                    self._dense_hyperball_radius(p),
+                    trial_norms,
+                )
 
     def _select_submatrix(
         self,
@@ -938,46 +1666,19 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             else:
                 param.index_add_(dim=1, index=indices, source=scaled_ortho)
 
-    def _apply_submatrix_update_master(
-        self,
-        master: torch.Tensor,
-        param: torch.Tensor,
-        ortho: torch.Tensor,
-        indices: torch.Tensor | None,
-        lr: float | torch.Tensor,
-        select_dim: int,
-    ) -> None:
-        """Apply orthogonalized update to FP32 master, then copy to BF16 param."""
-        ortho = ortho.float()
-
-        if indices is None or self.fraction == 1.0:
-            # Full matrix update. lr may be a tensor (capturable), so scale via
-            # multiply rather than ``alpha=`` (Tensor.add_ only accepts a Number).
-            master.add_(ortho * (-lr))
-        else:
-            # Submatrix update at selected indices
-            scaled_ortho = -lr * ortho
-            if select_dim == -2 or select_dim == 0:
-                master.index_add_(dim=0, index=indices, source=scaled_ortho)
-            else:
-                master.index_add_(dim=1, index=indices, source=scaled_ortho)
-        # Write the BF16 param directly from the updated FP32 master so we do not
-        # depend on LowPrecisionCallback (the OptimizersContainer hides
-        # master_weights from it). Matches FusedAdam's in-kernel param write.
-        param.copy_(master)
-
     def _step_adamw(self) -> None:
         """
         AdamW step using Transformer Engine's fused kernel.
 
         Iterates over param groups so each group's lr / betas / eps / weight_decay
         (set by the factory's lr_multipliers and disable_weight_decay_for_1d_params)
-        is honored, then batches by dtype within the group. The per-group step
-        counter lives on ``group["step"]`` (FusedAdam-style) so it is
-        round-tripped by the distributed-checkpoint optimizer state dict.
+        is honored. The per-group step counter lives on ``group["step"]``
+        (FusedAdam-style) so it is round-tripped by the distributed-checkpoint
+        optimizer state dict.
 
-        When master_weights=True and capturable=True, uses
-        multi_tensor_adam_capturable_master which maintains FP32 master weights.
+        Params and moments are all FP32 (see :meth:`add_param_group`), so a group is one
+        dtype batch for ``multi_tensor_adam_capturable``, which updates the param in
+        place -- there is no master weight for it to maintain alongside.
         """
         if not self.adamw_params:
             return
@@ -997,17 +1698,17 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             # Per-group step counter stored on the group (FusedAdam convention) so
             # DCP round-trips it on resume.
             if group.get("step", None) is not None:
-                if self.capturable and not isinstance(group["step"], torch.Tensor):
+                if not isinstance(group["step"], torch.Tensor):
                     group["step"] = torch.tensor(group["step"], dtype=torch.int32, device=device)
-                group["step"] = (
-                    group["step"].to(device=device) if isinstance(group["step"], torch.Tensor) else group["step"]
-                )
+                group["step"] = group["step"].to(device=device)
                 group["step"] += 1
             else:
-                group["step"] = torch.tensor([1], dtype=torch.int32, device=device) if self.capturable else 1
+                group["step"] = torch.tensor([1], dtype=torch.int32, device=device)
 
-            if self.capturable and not isinstance(group["lr"], torch.Tensor):
-                group["lr"] = torch.tensor(group["lr"], dtype=torch.float32, device=device)
+            # An LR scheduler may have written a plain float into the group.
+            # DCP state initialization can temporarily substitute a CPU tensor.
+            # TE's capturable kernel requires an FP32 LR on the parameter's device.
+            group["lr"] = torch.as_tensor(group["lr"], dtype=torch.float32, device=device)
 
             lr = group["lr"]
             wd = group["weight_decay"]
@@ -1015,105 +1716,42 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
             beta1, beta2 = group["betas"]
             eps = group["eps"]
 
-            g_16, p_16, m_16, v_16 = [], [], [], []
-            g_bf, p_bf, m_bf, v_bf = [], [], [], []
-            g_32, p_32, m_32, v_32 = [], [], [], []
-            p_16_master, p_bf_master, p_32_master = [], [], []
+            grads, params, exp_avgs, exp_avg_sqs = [], [], [], []
 
             for p in group_params:
                 if p.grad is None:
                     continue
-
-                grad = get_local_tensor_if_DTensor(p.grad)
-                param = get_local_tensor_if_DTensor(p)
 
                 state = self.state[p]
                 if len(state) == 0:
                     state["exp_avg"] = torch.zeros_like(p).float()
                     state["exp_avg_sq"] = torch.zeros_like(p).float()
 
-                exp_avg = get_local_tensor_if_DTensor(state["exp_avg"])
-                exp_avg_sq = get_local_tensor_if_DTensor(state["exp_avg_sq"])
-                master = get_local_tensor_if_DTensor(self._param_to_master[id(p)]) if self.master_weights else None
+                grads.append(get_local_tensor_if_DTensor(p.grad))
+                params.append(get_local_tensor_if_DTensor(p))
+                exp_avgs.append(get_local_tensor_if_DTensor(state["exp_avg"]))
+                exp_avg_sqs.append(get_local_tensor_if_DTensor(state["exp_avg_sq"]))
 
-                if p.dtype == torch.float16:
-                    g_16.append(grad)
-                    p_16.append(param)
-                    m_16.append(exp_avg)
-                    v_16.append(exp_avg_sq)
-                    if self.master_weights:
-                        p_16_master.append(master)
-                elif p.dtype == torch.bfloat16:
-                    g_bf.append(grad)
-                    p_bf.append(param)
-                    m_bf.append(exp_avg)
-                    v_bf.append(exp_avg_sq)
-                    if self.master_weights:
-                        p_bf_master.append(master)
-                elif p.dtype == torch.float32:
-                    g_32.append(grad)
-                    p_32.append(param)
-                    m_32.append(exp_avg)
-                    v_32.append(exp_avg_sq)
-                    if self.master_weights:
-                        p_32_master.append(master)
-                else:
-                    raise RuntimeError(f"Unsupported dtype {p.dtype}")
+            if not grads:
+                continue
 
-            if self.capturable:
-                # The capturable-master kernel requires an inverse-scale argument;
-                # bf16-only training has no grad scaler, so it is a constant one.
-                kernel_inv_scale = torch.ones((1,), device=device, dtype=torch.float32)
-                dtype_batches = (
-                    (g_16, p_16, m_16, v_16, p_16_master),
-                    (g_bf, p_bf, m_bf, v_bf, p_bf_master),
-                    (g_32, p_32, m_32, v_32, p_32_master),
-                )
-                kernel = (
-                    self._multi_tensor_adam_capturable_master
-                    if self.master_weights
-                    else self._multi_tensor_adam_capturable
-                )
-                for g_, p_, m_, v_, pm_ in dtype_batches:
-                    if len(g_) == 0:
-                        continue
-                    tensor_lists = [g_, p_, m_, v_, pm_] if self.master_weights else [g_, p_, m_, v_]
-                    te.pytorch.optimizers.multi_tensor_applier(
-                        kernel,
-                        self._dummy_overflow_buf,
-                        tensor_lists,
-                        lr,
-                        beta1,
-                        beta2,
-                        eps,
-                        step,
-                        adam_w_mode,
-                        bias_correction,
-                        wd,
-                        kernel_inv_scale,
-                    )
-            else:
-                dtype_batches = (
-                    (g_16, p_16, m_16, v_16),
-                    (g_bf, p_bf, m_bf, v_bf),
-                    (g_32, p_32, m_32, v_32),
-                )
-                for g_, p_, m_, v_ in dtype_batches:
-                    if len(g_) == 0:
-                        continue
-                    te.pytorch.optimizers.multi_tensor_applier(
-                        self._multi_tensor_adam,
-                        self._dummy_overflow_buf,
-                        [g_, p_, m_, v_],
-                        lr,
-                        beta1,
-                        beta2,
-                        eps,
-                        step,
-                        adam_w_mode,
-                        bias_correction,
-                        wd,
-                    )
+            # The capturable kernel requires an inverse-scale argument; bf16-only
+            # training has no grad scaler, so it is a constant one.
+            kernel_inv_scale = torch.ones((1,), device=device, dtype=torch.float32)
+            te.pytorch.optimizers.multi_tensor_applier(
+                self._multi_tensor_adam_capturable,
+                self._dummy_overflow_buf,
+                [grads, params, exp_avgs, exp_avg_sqs],
+                lr,
+                beta1,
+                beta2,
+                eps,
+                step,
+                adam_w_mode,
+                bias_correction,
+                wd,
+                kernel_inv_scale,
+            )
 
     def load_state_dict(self, state_dict: dict) -> None:
         """Load optimizer state.
@@ -1121,29 +1759,53 @@ class Dion2WithAuxAdamW(torch.optim.Optimizer):
         The optimizer state (per-param momentum / exp_avg / exp_avg_sq and the
         per-group ``step``) round-trips through the base ``torch.optim.Optimizer``
         state dict, so the distributed-checkpoint container can save/restore it
-        with FSDP2 resharding just like FusedAdam. Master weights are *not*
-        checkpointed; they are rebuilt from the restored params on the next
-        ``step()`` (see ``_maybe_init_master_weights``).
-        """
-        super().load_state_dict(state_dict)
+        with FSDP2 resharding just like FusedAdam. There is no master weight to
+        restore: the FP32 weight is the parameter itself, which the model checkpoint
+        carries.
 
-        # Force master weights to be rebuilt from the (now restored) params.
-        self._masters_initialized = False
-        self.param_groups_master = None
+        The state needs no dtype fix-up either. ``super().load_state_dict`` casts every
+        floating-point state tensor to its param's dtype, which the FP32-param invariant
+        makes FP32 -- so the moments and the momentum buffer come back FP32 whatever
+        precision the checkpoint stored them in.
+        """
+        # ``Optimizer.load_state_dict`` casts floating optimizer-state tensors to
+        # the parameter dtype. Preserve fixed FP32 radii across that conversion;
+        # otherwise loading a BF16 model would permanently quantize its sphere.
+        saved_radii: dict[nn.Parameter, torch.Tensor] = {}
+        saved_state = state_dict.get("state", {})
+        for saved_group, current_group in zip(state_dict.get("param_groups", []), self.param_groups, strict=True):
+            for saved_param_id, current_param in zip(
+                saved_group.get("params", []), current_group["params"], strict=True
+            ):
+                saved_param_state = saved_state.get(saved_param_id, {})
+                if "hyperball_radius" in saved_param_state:
+                    saved_radius = saved_param_state["hyperball_radius"]
+                    # Preserve a stacked expert radius DTensor as a DTensor: its
+                    # global shape and Shard(0) placement are what allow DCP to
+                    # restore or reshard the per-expert values correctly.
+                    saved_radii[current_param] = saved_radius.detach().float().clone()
+
+        super().load_state_dict(state_dict)
 
         for group in self.param_groups:
             device = group["params"][0].device if group["params"] else "cuda"
-            if self.capturable:
-                if isinstance(group["lr"], torch.Tensor):
-                    group["lr"] = group["lr"].to(device=device)
-                else:
-                    group["lr"] = torch.tensor(group["lr"], dtype=torch.float32, device=device)
-                if group.get("step", None) is not None and not isinstance(group["step"], torch.Tensor):
-                    group["step"] = torch.tensor(group["step"], dtype=torch.int32, device=device)
-            for p in group["params"]:
-                state = self.state[p]
-                if "exp_avg" in state:
-                    state["exp_avg"] = state["exp_avg"].float()
-                    state["exp_avg_sq"] = state["exp_avg_sq"].float()
-                if "momentum_buffer" in state:
-                    state["momentum_buffer"] = state["momentum_buffer"].float()
+            # load_state_dict copies param_groups from the checkpoint verbatim, so restore
+            # the device tensors the capturable kernels require.
+            if isinstance(group["lr"], torch.Tensor):
+                group["lr"] = group["lr"].to(device=device)
+            else:
+                group["lr"] = torch.tensor(group["lr"], dtype=torch.float32, device=device)
+            if group.get("step", None) is not None and not isinstance(group["step"], torch.Tensor):
+                group["step"] = torch.tensor(group["step"], dtype=torch.int32, device=device)
+
+        # ``super().load_state_dict`` replaces every param_group dict (it rebuilds them
+        # from the checkpoint and re-attaches the current params), so the map built in
+        # categorize_params now points at the discarded dicts -- the DION2 and AdamW
+        # updates would read a pre-resume lr / weight_decay that no scheduler updates.
+        self._param_group_map = {id(p): group for group in self.param_groups for p in group["params"]}
+
+        for p, radius in saved_radii.items():
+            local_device = get_local_tensor_if_DTensor(p).device
+            self.state[p]["hyperball_radius"] = radius.to(device=local_device, dtype=torch.float32)
+        if getattr(self, "dion2_hyperball", False):
+            self._dense_owner_radii = {}
