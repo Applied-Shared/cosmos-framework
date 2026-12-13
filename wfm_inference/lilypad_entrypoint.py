@@ -139,6 +139,98 @@ def _remap_hf_snapshot(
         logger.info("Remapped %s: %s -> %s", repo, actual_revision[:8], expected_revision[:8])
 
 
+_EXPORT_COMPLETION_MARKER = "checkpoint.json"
+
+
+def _resolve_hf_cache_config(base_config: dict) -> tuple[str, str, list[dict]] | None:
+    """Extract ``(bucket, prefix, snapshots)`` for the HF hub cache, if configured.
+
+    Supports both the explicit ``hf_cache_bucket``/``hf_cache_prefix``/``hf_snapshots``
+    schema and the ``cosmos3_transfer_auto_multiview_inference.yaml`` schema
+    (``checkpoint_bucket``/``checkpoint_prefix``/``checkpoint_repository``/``checkpoint_revision``).
+    """
+    if base_config.get("hf_cache_bucket") and base_config.get("hf_cache_prefix"):
+        return (
+            base_config["hf_cache_bucket"],
+            base_config["hf_cache_prefix"],
+            base_config.get("hf_snapshots", []),
+        )
+    if (
+        base_config.get("checkpoint_bucket")
+        and base_config.get("checkpoint_prefix")
+        and base_config.get("checkpoint_repository")
+        and base_config.get("checkpoint_revision")
+    ):
+        return (
+            base_config["checkpoint_bucket"],
+            base_config["checkpoint_prefix"],
+            [
+                {
+                    "repo": base_config["checkpoint_repository"],
+                    "revision": base_config["checkpoint_revision"],
+                }
+            ],
+        )
+    return None
+
+
+def _setup_custom_checkpoint(
+    plain_client: "boto3.client",
+    cached_client: "boto3.client",
+    checkpoint_bucket: str,
+    checkpoint_key: str,
+    cache_root: Path,
+    logger: "logging.Logger",
+) -> Path:
+    """Download an exported Transfer-Auto HF checkpoint directory from OCI.
+
+    Skips the download when ``checkpoint.json`` is already present in the worker
+    cache. Fails closed if the prefix is empty or lacks ``checkpoint.json``.
+    """
+    normalized_key = checkpoint_key.strip("/")
+    if not normalized_key:
+        raise ValueError("checkpoint_key must be a non-empty OCI prefix")
+    dest_dir = cache_root / checkpoint_bucket / normalized_key
+    marker = dest_dir / _EXPORT_COMPLETION_MARKER
+    if marker.is_file():
+        logger.info("Custom checkpoint already cached at %s, skipping download", dest_dir)
+        return dest_dir
+
+    logger.info("Downloading custom checkpoint from s3://%s/%s/", checkpoint_bucket, normalized_key)
+    paginator = plain_client.get_paginator("list_objects_v2")
+    downloaded = 0
+    for page in paginator.paginate(Bucket=checkpoint_bucket, Prefix=f"{normalized_key}/"):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            relative = key[len(normalized_key) :].lstrip("/")
+            if not relative:
+                continue
+            target = dest_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            cached_client.download_file(checkpoint_bucket, key, str(target))
+            downloaded += 1
+
+    if downloaded == 0:
+        raise FileNotFoundError(
+            f"No checkpoint files found under s3://{checkpoint_bucket}/{normalized_key}/"
+        )
+    if not marker.is_file():
+        raise FileNotFoundError(
+            f"Exported checkpoint s3://{checkpoint_bucket}/{normalized_key}/ is missing {_EXPORT_COMPLETION_MARKER}"
+        )
+    logger.info("Downloaded %d checkpoint file(s) to %s", downloaded, dest_dir)
+    return dest_dir
+
+
+def _default_checkpoint_path(base_config: dict) -> str:
+    """Return the stock checkpoint identifier when no custom OCI checkpoint_key is set."""
+    if base_config.get("checkpoint_path"):
+        return str(base_config["checkpoint_path"])
+    if base_config.get("checkpoint_repository"):
+        return str(base_config["checkpoint_repository"])
+    return "Cosmos3-Nano"
+
+
 _OCI_ENDPOINT_REGION_RE = re.compile(r"objectstorage\.[a-z0-9-]+\.oraclecloud\.com")
 
 
@@ -273,19 +365,49 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
 
     hf_cache_dir = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache" / "huggingface" / "hub"))
 
-    _setup_hf_cache(
-        hf_plain,
-        cached_client,
-        base_config["hf_cache_bucket"],
-        base_config["hf_cache_prefix"],
-        hf_cache_dir,
-        base_config["hf_snapshots"],
-        logger,
-    )
+    hf_cache_cfg = _resolve_hf_cache_config(base_config)
+    if hf_cache_cfg is not None:
+        hf_bucket, hf_prefix, hf_snapshots = hf_cache_cfg
+        _setup_hf_cache(
+            hf_plain,
+            cached_client,
+            hf_bucket,
+            hf_prefix,
+            hf_cache_dir,
+            hf_snapshots,
+            logger,
+        )
     os.environ["HF_HUB_OFFLINE"] = "1"
 
     num_gpus = base_config.get("num_gpus", 1)
-    checkpoint_path = base_config.get("checkpoint_path", "Cosmos3-Nano")
+    if base_config.get("checkpoint_key"):
+        checkpoint_bucket = base_config.get("checkpoint_bucket")
+        if not checkpoint_bucket:
+            raise ValueError("checkpoint_bucket is required when checkpoint_key is set")
+        checkpoint_region = base_config.get("checkpoint_region")
+        checkpoint_plain = plain_client_for(checkpoint_region)
+        if get_readonly_boto_client is not None:
+            try:
+                checkpoint_cached = (
+                    get_readonly_boto_client(region_name=checkpoint_region)
+                    if checkpoint_region
+                    else get_readonly_boto_client()
+                )
+            except TypeError:
+                checkpoint_cached = get_readonly_boto_client()
+        else:
+            checkpoint_cached = checkpoint_plain
+        custom_dir = _setup_custom_checkpoint(
+            checkpoint_plain,
+            checkpoint_cached,
+            checkpoint_bucket,
+            base_config["checkpoint_key"],
+            _WORKER_CACHE_DIR / "custom_checkpoints",
+            logger,
+        )
+        checkpoint_path = str(custom_dir)
+    else:
+        checkpoint_path = _default_checkpoint_path(base_config)
     parallelism_preset = base_config.get("parallelism_preset", "latency")
     parallelism_axes = _parallelism_axis_flags(base_config)
     seed = base_config.get("seed", 2026)
