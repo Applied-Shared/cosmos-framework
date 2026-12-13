@@ -224,22 +224,26 @@ def rebind_saved_config(config_path: Path, assets: StagedAssets) -> Path:
     if not isinstance(data, dict):
         raise ValueError(f"Expected mapping in saved config {config_path}")
 
+    tokenizer_dir = str(assets.bundle_dir / "resources" / "tokenizer")
     model_cfg = (data.get("model") or {}).get("config") or {}
     vlm_cfg = model_cfg.get("vlm_config") or {}
     tokenizer = vlm_cfg.get("tokenizer")
     if isinstance(tokenizer, dict):
+        for field in ("directory", "pretrained_model_name"):
+            if field in tokenizer:
+                tokenizer[field] = tokenizer_dir
         if "bundle_dir" in tokenizer:
             tokenizer["bundle_dir"] = str(assets.bundle_dir)
-        elif "pretrained_model_name" in tokenizer:
-            tokenizer["pretrained_model_name"] = str(assets.bundle_dir / "resources" / "tokenizer")
 
     video_tokenizer = model_cfg.get("tokenizer")
-    if isinstance(video_tokenizer, dict) and "vae_pth" in video_tokenizer:
-        video_tokenizer["vae_pth"] = str(assets.video_vae_path)
+    if isinstance(video_tokenizer, dict):
+        for field in ("vae_path", "vae_pth"):
+            if field in video_tokenizer:
+                video_tokenizer[field] = str(assets.video_vae_path)
 
     lidar_tokenizer = model_cfg.get("lidar_tokenizer")
     if isinstance(lidar_tokenizer, dict):
-        for field in ("vae_pth", "checkpoint_path", "pretrained_model_name"):
+        for field in ("vae_path", "vae_pth", "checkpoint_path", "pretrained_model_name"):
             if field in lidar_tokenizer:
                 lidar_tokenizer[field] = str(assets.lidar_vae_path)
 

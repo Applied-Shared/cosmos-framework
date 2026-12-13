@@ -175,9 +175,9 @@ def test_rebind_saved_config_rewrites_tokenizer_and_vae_paths(tmp_path: Path) ->
             {
                 "model": {
                     "config": {
-                        "vlm_config": {"tokenizer": {"bundle_dir": "/old/worker/bundle"}},
-                        "tokenizer": {"vae_pth": "/old/worker/video.pth"},
-                        "lidar_tokenizer": {"vae_pth": "/old/worker/lidar.safetensors"},
+                        "vlm_config": {"tokenizer": {"directory": "/old/worker/bundle/resources/tokenizer"}},
+                        "tokenizer": {"vae_path": "/old/worker/video.pth"},
+                        "lidar_tokenizer": {"vae_path": "/old/worker/lidar.safetensors"},
                     }
                 }
             }
@@ -192,6 +192,8 @@ def test_rebind_saved_config_rewrites_tokenizer_and_vae_paths(tmp_path: Path) ->
     rebind_saved_config(config_path, assets)
     updated = yaml.safe_load(config_path.read_text())
 
-    assert updated["model"]["config"]["vlm_config"]["tokenizer"]["bundle_dir"] == str(assets.bundle_dir)
-    assert updated["model"]["config"]["tokenizer"]["vae_pth"] == str(assets.video_vae_path)
-    assert updated["model"]["config"]["lidar_tokenizer"]["vae_pth"] == str(assets.lidar_vae_path)
+    assert updated["model"]["config"]["vlm_config"]["tokenizer"]["directory"] == str(
+        assets.bundle_dir / "resources" / "tokenizer"
+    )
+    assert updated["model"]["config"]["tokenizer"]["vae_path"] == str(assets.video_vae_path)
+    assert updated["model"]["config"]["lidar_tokenizer"]["vae_path"] == str(assets.lidar_vae_path)
