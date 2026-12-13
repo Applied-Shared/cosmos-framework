@@ -100,7 +100,7 @@ def test_resolve_hf_cache_config_explicit_hf_keys() -> None:
         }
     )
 
-    assert result == ("sensor-sim-wfm", "checkpoints/hf-cache-cosmos3", snapshots)
+    assert result == ("sensor-sim-wfm", "checkpoints/hf-cache-cosmos3", snapshots, None)
 
 
 def test_resolve_hf_cache_config_transfer_auto_yaml_keys() -> None:
@@ -112,6 +112,7 @@ def test_resolve_hf_cache_config_transfer_auto_yaml_keys() -> None:
             "checkpoint_prefix": "checkpoints/hf-cache-cosmos3",
             "checkpoint_repository": "nvidia/Cosmos3-Nano-Transfer-Auto",
             "checkpoint_revision": "ac871d0981046cfd3e7bf99e57c449520b1f28c3",
+            "checkpoint_region": "us-chicago-1",
         }
     )
 
@@ -124,6 +125,7 @@ def test_resolve_hf_cache_config_transfer_auto_yaml_keys() -> None:
                 "revision": "ac871d0981046cfd3e7bf99e57c449520b1f28c3",
             }
         ],
+        "us-chicago-1",
     )
 
 
@@ -133,15 +135,18 @@ def test_resolve_hf_cache_config_returns_none_when_omitted() -> None:
     assert _resolve_hf_cache_config({"checkpoint_bucket": "b", "checkpoint_key": "k"}) is None
 
 
-def test_default_checkpoint_path_precedence() -> None:
+def test_default_checkpoint_path_precedence(tmp_path) -> None:
     from wfm_inference.lilypad_entrypoint import _default_checkpoint_path
 
-    assert _default_checkpoint_path({"checkpoint_path": "Cosmos3-Super"}) == "Cosmos3-Super"
-    assert (
-        _default_checkpoint_path({"checkpoint_repository": "nvidia/Cosmos3-Nano-Transfer-Auto"})
-        == "nvidia/Cosmos3-Nano-Transfer-Auto"
-    )
-    assert _default_checkpoint_path({}) == "Cosmos3-Nano"
+    assert _default_checkpoint_path({"checkpoint_path": "Cosmos3-Super"}, tmp_path) == "Cosmos3-Super"
+    assert _default_checkpoint_path(
+        {
+            "checkpoint_repository": "nvidia/Cosmos3-Nano-Transfer-Auto",
+            "checkpoint_revision": "ac871d09",
+        },
+        tmp_path,
+    ) == str(tmp_path / "models--nvidia--Cosmos3-Nano-Transfer-Auto" / "snapshots" / "ac871d09")
+    assert _default_checkpoint_path({}, tmp_path) == "Cosmos3-Nano"
 
 
 def test_setup_custom_checkpoint_downloads_and_caches(tmp_path) -> None:
@@ -224,3 +229,47 @@ def test_setup_custom_checkpoint_fails_closed_without_marker(tmp_path) -> None:
             cache_root,
             logging.getLogger(__name__),
         )
+
+
+def test_setup_custom_checkpoint_cleans_up_interrupted_download(tmp_path) -> None:
+    import logging
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from wfm_inference.lilypad_entrypoint import _setup_custom_checkpoint
+
+    cache_root = tmp_path / "cache"
+    plain_client = MagicMock()
+    cached_client = MagicMock()
+    paginator = MagicMock()
+    paginator.paginate.return_value = [
+        {
+            "Contents": [
+                {"Key": "exports/run1/iter_200/checkpoint.json"},
+                {"Key": "exports/run1/iter_200/model.safetensors"},
+            ]
+        }
+    ]
+    plain_client.get_paginator.return_value = paginator
+
+    def fail_on_weights(bucket: str, key: str, dest: str) -> None:
+        if key.endswith("checkpoint.json"):
+            Path(dest).write_text("{}")
+            return
+        raise RuntimeError("network interrupted")
+
+    cached_client.download_file.side_effect = fail_on_weights
+
+    with pytest.raises(RuntimeError, match="network interrupted"):
+        _setup_custom_checkpoint(
+            plain_client,
+            cached_client,
+            "sensor-sim-wfm",
+            "exports/run1/iter_200",
+            cache_root,
+            logging.getLogger(__name__),
+        )
+
+    assert not (cache_root / "sensor-sim-wfm" / "exports/run1/iter_200").exists()
