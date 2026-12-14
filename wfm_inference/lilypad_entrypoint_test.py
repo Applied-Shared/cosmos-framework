@@ -149,6 +149,13 @@ def test_default_checkpoint_path_precedence(tmp_path) -> None:
     assert _default_checkpoint_path({}, tmp_path) == "Cosmos3-Nano"
 
 
+
+def _make_head_metadata(etag: str = '"etag-v1"', last_modified: str = "2026-12-14T10:00:00+00:00") -> dict:
+    from datetime import datetime
+
+    return {"ETag": etag, "LastModified": datetime.fromisoformat(last_modified)}
+
+
 def test_setup_custom_checkpoint_downloads_and_caches(tmp_path) -> None:
     import logging
     from pathlib import Path
@@ -159,11 +166,13 @@ def test_setup_custom_checkpoint_downloads_and_caches(tmp_path) -> None:
     cache_root = tmp_path / "cache"
     plain_client = MagicMock()
     cached_client = MagicMock()
+    plain_client.head_object.return_value = _make_head_metadata()
     paginator = MagicMock()
     paginator.paginate.return_value = [
         {
             "Contents": [
                 {"Key": "exports/run1/iter_200/config.json"},
+                {"Key": "exports/run1/iter_200/model.safetensors"},
                 {"Key": "exports/run1/iter_200/checkpoint.json"},
             ]
         }
@@ -184,10 +193,9 @@ def test_setup_custom_checkpoint_downloads_and_caches(tmp_path) -> None:
         logging.getLogger(__name__),
     )
 
-    assert dest == cache_root / "sensor-sim-wfm" / "exports/run1/iter_200"
-    assert cached_client.download_file.call_count == 2
+    assert dest.parent == cache_root / "sensor-sim-wfm" / "exports/run1/iter_200"
+    assert cached_client.download_file.call_count == 3
 
-    # Second call hits worker cache and skips S3 pagination.
     plain_client.get_paginator.reset_mock()
     cached_client.download_file.reset_mock()
     dest_cached = _setup_custom_checkpoint(
@@ -203,7 +211,91 @@ def test_setup_custom_checkpoint_downloads_and_caches(tmp_path) -> None:
     cached_client.download_file.assert_not_called()
 
 
+def test_setup_custom_checkpoint_invalidates_warm_cache_on_reexport(tmp_path) -> None:
+    import logging
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    from wfm_inference.lilypad_entrypoint import _setup_custom_checkpoint
+
+    cache_root = tmp_path / "cache"
+    plain_client = MagicMock()
+    cached_client = MagicMock()
+    paginator = MagicMock()
+    paginator.paginate.return_value = [
+        {
+            "Contents": [
+                {"Key": "exports/run1/iter_200/config.json"},
+                {"Key": "exports/run1/iter_200/model.safetensors"},
+                {"Key": "exports/run1/iter_200/checkpoint.json"},
+            ]
+        }
+    ]
+    plain_client.get_paginator.return_value = paginator
+
+    payload = {"weights": "v1"}
+    cached_client.download_file.side_effect = lambda bucket, key, dest: Path(dest).write_text(payload["weights"])
+
+    plain_client.head_object.return_value = _make_head_metadata(
+        etag='"same-etag"', last_modified="2026-12-14T10:00:00+00:00"
+    )
+    first_dest = _setup_custom_checkpoint(
+        plain_client,
+        cached_client,
+        "sensor-sim-wfm",
+        "exports/run1/iter_200",
+        cache_root,
+        logging.getLogger(__name__),
+    )
+    assert (first_dest / "model.safetensors").read_text() == "v1"
+
+    payload["weights"] = "v2"
+    plain_client.head_object.return_value = _make_head_metadata(
+        etag='"same-etag"', last_modified="2026-12-14T11:00:00+00:00"
+    )
+    second_dest = _setup_custom_checkpoint(
+        plain_client,
+        cached_client,
+        "sensor-sim-wfm",
+        "exports/run1/iter_200",
+        cache_root,
+        logging.getLogger(__name__),
+    )
+
+    assert second_dest != first_dest
+    assert not first_dest.exists()
+    assert (second_dest / "model.safetensors").read_text() == "v2"
+
+
 def test_setup_custom_checkpoint_fails_closed_without_marker(tmp_path) -> None:
+    import logging
+    from unittest.mock import MagicMock
+
+    import botocore.exceptions
+    import pytest
+
+    from wfm_inference.lilypad_entrypoint import _setup_custom_checkpoint
+
+    cache_root = tmp_path / "cache"
+    plain_client = MagicMock()
+    cached_client = MagicMock()
+    plain_client.head_object.side_effect = botocore.exceptions.ClientError(
+        {"Error": {"Code": "404", "Message": "Not Found"}, "ResponseMetadata": {"HTTPStatusCode": 404}},
+        "HeadObject",
+    )
+
+    with pytest.raises(FileNotFoundError, match="checkpoint.json"):
+        _setup_custom_checkpoint(
+            plain_client,
+            cached_client,
+            "sensor-sim-wfm",
+            "exports/run1/iter_200",
+            cache_root,
+            logging.getLogger(__name__),
+        )
+
+
+def test_setup_custom_checkpoint_rejects_marker_only_download(tmp_path) -> None:
     import logging
     from pathlib import Path
     from unittest.mock import MagicMock
@@ -215,12 +307,115 @@ def test_setup_custom_checkpoint_fails_closed_without_marker(tmp_path) -> None:
     cache_root = tmp_path / "cache"
     plain_client = MagicMock()
     cached_client = MagicMock()
+    plain_client.head_object.return_value = _make_head_metadata()
     paginator = MagicMock()
-    paginator.paginate.return_value = [{"Contents": [{"Key": "exports/run1/iter_200/config.json"}]}]
+    paginator.paginate.return_value = [{"Contents": [{"Key": "exports/run1/iter_200/checkpoint.json"}]}]
     plain_client.get_paginator.return_value = paginator
     cached_client.download_file.side_effect = lambda bucket, key, dest: Path(dest).write_text("{}")
 
-    with pytest.raises(FileNotFoundError, match="checkpoint.json"):
+    with pytest.raises(FileNotFoundError, match="config.json"):
+        _setup_custom_checkpoint(
+            plain_client,
+            cached_client,
+            "sensor-sim-wfm",
+            "exports/run1/iter_200",
+            cache_root,
+            logging.getLogger(__name__),
+        )
+
+    prefix_dir = cache_root / "sensor-sim-wfm" / "exports/run1/iter_200"
+    assert not any(prefix_dir.iterdir())
+
+
+def test_setup_custom_checkpoint_redownloads_incomplete_cached_entry(tmp_path) -> None:
+    import logging
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    from wfm_inference.lilypad_entrypoint import _checkpoint_generation_id, _setup_custom_checkpoint
+
+    cache_root = tmp_path / "cache"
+    plain_client = MagicMock()
+    cached_client = MagicMock()
+    plain_client.head_object.return_value = _make_head_metadata()
+    gen_id = _checkpoint_generation_id(plain_client, "sensor-sim-wfm", "exports/run1/iter_200")
+
+    broken_cache = cache_root / "sensor-sim-wfm" / "exports/run1/iter_200" / gen_id
+    broken_cache.mkdir(parents=True)
+    (broken_cache / "checkpoint.json").write_text("{}")
+    (broken_cache / "config.json").write_text("{}")
+
+    paginator = MagicMock()
+    paginator.paginate.return_value = [
+        {
+            "Contents": [
+                {"Key": "exports/run1/iter_200/config.json"},
+                {"Key": "exports/run1/iter_200/model.safetensors"},
+                {"Key": "exports/run1/iter_200/checkpoint.json"},
+            ]
+        }
+    ]
+    plain_client.get_paginator.return_value = paginator
+    cached_client.download_file.side_effect = lambda bucket, key, dest: Path(dest).write_text("repaired")
+
+    dest = _setup_custom_checkpoint(
+        plain_client,
+        cached_client,
+        "sensor-sim-wfm",
+        "exports/run1/iter_200",
+        cache_root,
+        logging.getLogger(__name__),
+    )
+
+    assert dest == broken_cache
+    assert (dest / "model.safetensors").read_text() == "repaired"
+
+
+def test_setup_custom_checkpoint_rejects_missing_indexed_shard(tmp_path) -> None:
+    import json
+    import logging
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from wfm_inference.lilypad_entrypoint import _setup_custom_checkpoint
+
+    cache_root = tmp_path / "cache"
+    plain_client = MagicMock()
+    cached_client = MagicMock()
+    plain_client.head_object.return_value = _make_head_metadata()
+    paginator = MagicMock()
+    paginator.paginate.return_value = [
+        {
+            "Contents": [
+                {"Key": "exports/run1/iter_200/config.json"},
+                {"Key": "exports/run1/iter_200/model-00001-of-00002.safetensors"},
+                {"Key": "exports/run1/iter_200/model.safetensors.index.json"},
+                {"Key": "exports/run1/iter_200/checkpoint.json"},
+            ]
+        }
+    ]
+    plain_client.get_paginator.return_value = paginator
+
+    def fake_download(bucket: str, key: str, dest: str) -> None:
+        if key.endswith("model.safetensors.index.json"):
+            Path(dest).write_text(
+                json.dumps(
+                    {
+                        "weight_map": {
+                            "a": "model-00001-of-00002.safetensors",
+                            "b": "model-00002-of-00002.safetensors",
+                        }
+                    }
+                )
+            )
+            return
+        Path(dest).write_text("{}")
+
+    cached_client.download_file.side_effect = fake_download
+
+    with pytest.raises(FileNotFoundError, match="model-00002-of-00002.safetensors"):
         _setup_custom_checkpoint(
             plain_client,
             cached_client,
@@ -243,11 +438,13 @@ def test_setup_custom_checkpoint_cleans_up_interrupted_download(tmp_path) -> Non
     cache_root = tmp_path / "cache"
     plain_client = MagicMock()
     cached_client = MagicMock()
+    plain_client.head_object.return_value = _make_head_metadata()
     paginator = MagicMock()
     paginator.paginate.return_value = [
         {
             "Contents": [
                 {"Key": "exports/run1/iter_200/checkpoint.json"},
+                {"Key": "exports/run1/iter_200/config.json"},
                 {"Key": "exports/run1/iter_200/model.safetensors"},
             ]
         }
@@ -272,4 +469,48 @@ def test_setup_custom_checkpoint_cleans_up_interrupted_download(tmp_path) -> Non
             logging.getLogger(__name__),
         )
 
-    assert not (cache_root / "sensor-sim-wfm" / "exports/run1/iter_200").exists()
+    prefix_dir = cache_root / "sensor-sim-wfm" / "exports/run1/iter_200"
+    assert not any(prefix_dir.iterdir())
+
+
+def test_setup_custom_checkpoint_fails_when_remote_changes_mid_download(tmp_path) -> None:
+    import logging
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    import pytest
+
+    from wfm_inference.lilypad_entrypoint import _setup_custom_checkpoint
+
+    cache_root = tmp_path / "cache"
+    plain_client = MagicMock()
+    cached_client = MagicMock()
+    plain_client.head_object.side_effect = [
+        _make_head_metadata(etag='"v1"', last_modified="2026-12-14T10:00:00+00:00"),
+        _make_head_metadata(etag='"v2"', last_modified="2026-12-14T10:05:00+00:00"),
+    ]
+    paginator = MagicMock()
+    paginator.paginate.return_value = [
+        {
+            "Contents": [
+                {"Key": "exports/run1/iter_200/config.json"},
+                {"Key": "exports/run1/iter_200/model.safetensors"},
+                {"Key": "exports/run1/iter_200/checkpoint.json"},
+            ]
+        }
+    ]
+    plain_client.get_paginator.return_value = paginator
+    cached_client.download_file.side_effect = lambda bucket, key, dest: Path(dest).write_text("{}")
+
+    with pytest.raises(RuntimeError, match="changed during download"):
+        _setup_custom_checkpoint(
+            plain_client,
+            cached_client,
+            "sensor-sim-wfm",
+            "exports/run1/iter_200",
+            cache_root,
+            logging.getLogger(__name__),
+        )
+
+    prefix_dir = cache_root / "sensor-sim-wfm" / "exports/run1/iter_200"
+    assert not any(prefix_dir.iterdir())

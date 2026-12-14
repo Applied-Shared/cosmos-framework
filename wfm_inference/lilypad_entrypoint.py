@@ -14,6 +14,7 @@ Ported from cosmos-transfer2.5. Key differences from 2.5:
   key was multiview-specific and is dropped.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ from pathlib import Path
 
 import boto3
 import botocore.config
+import botocore.exceptions
 import ray
 
 logger = logging.getLogger(__name__)
@@ -176,6 +178,61 @@ def _resolve_hf_cache_config(base_config: dict) -> tuple[str, str, list[dict], s
     return None
 
 
+def _checkpoint_generation_id(
+    plain_client: "boto3.client",
+    checkpoint_bucket: str,
+    normalized_key: str,
+) -> str:
+    """Return a stable cache generation token from the remote ``checkpoint.json`` metadata."""
+    marker_key = f"{normalized_key}/{_EXPORT_COMPLETION_MARKER}"
+    try:
+        head = plain_client.head_object(Bucket=checkpoint_bucket, Key=marker_key)
+    except botocore.exceptions.ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if code in {"404", "NoSuchKey", "NotFound"} or status == 404:
+            raise FileNotFoundError(
+                f"Exported checkpoint s3://{checkpoint_bucket}/{normalized_key}/ is missing {_EXPORT_COMPLETION_MARKER}"
+            ) from exc
+        raise
+
+    etag = str(head.get("ETag", "")).strip('"')
+    last_modified = head.get("LastModified")
+    last_modified_str = last_modified.isoformat() if hasattr(last_modified, "isoformat") else str(last_modified or "")
+    version_id = str(head.get("VersionId", ""))
+    if not (etag or last_modified_str or version_id):
+        raise RuntimeError(
+            f"head_object returned no generation metadata for s3://{checkpoint_bucket}/{marker_key}"
+        )
+    return hashlib.sha256(f"{etag}|{last_modified_str}|{version_id}".encode("utf-8")).hexdigest()[:16]
+
+
+def _validate_checkpoint_dir(checkpoint_dir: Path) -> None:
+    """Verify that a downloaded or cached export directory contains required model files."""
+    marker = checkpoint_dir / _EXPORT_COMPLETION_MARKER
+    if not marker.is_file():
+        raise FileNotFoundError(f"Exported checkpoint {checkpoint_dir} is missing {_EXPORT_COMPLETION_MARKER}")
+    config_json = checkpoint_dir / "config.json"
+    if not config_json.is_file():
+        raise FileNotFoundError(f"Exported checkpoint {checkpoint_dir} is missing config.json")
+    safetensors = list(checkpoint_dir.glob("*.safetensors"))
+    if not safetensors:
+        raise FileNotFoundError(f"Exported checkpoint {checkpoint_dir} contains no .safetensors files")
+    index_json = checkpoint_dir / "model.safetensors.index.json"
+    if index_json.is_file():
+        index_data = json.loads(index_json.read_text(encoding="utf-8"))
+        weight_map = index_data.get("weight_map") if isinstance(index_data, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(f"Invalid weight_map in {index_json}")
+        missing_shards = sorted(
+            {shard for shard in weight_map.values() if not (checkpoint_dir / shard).is_file()}
+        )
+        if missing_shards:
+            raise FileNotFoundError(
+                f"Exported checkpoint {checkpoint_dir} is missing indexed shard(s): {', '.join(missing_shards)}"
+            )
+
+
 def _setup_custom_checkpoint(
     plain_client: "boto3.client",
     cached_client: "boto3.client",
@@ -186,22 +243,33 @@ def _setup_custom_checkpoint(
 ) -> Path:
     """Download an exported Transfer-Auto HF checkpoint directory from OCI.
 
-    Downloads into a staging directory and atomically renames it into ``dest_dir``
-    only after verifying ``checkpoint.json`` exists, so an interrupted download is
-    never treated as a complete cached checkpoint.
+    Keys the local worker cache by the remote ``checkpoint.json`` publication
+    generation (ETag + LastModified) so re-exports to the same prefix invalidate
+    warm worker caches. Validates required export artifacts both before reusing
+    a cached directory and before atomically promoting a fresh download.
     """
     import shutil
 
     normalized_key = checkpoint_key.strip("/")
     if not normalized_key:
         raise ValueError("checkpoint_key must be a non-empty OCI prefix")
-    dest_dir = cache_root / checkpoint_bucket / normalized_key
-    marker = dest_dir / _EXPORT_COMPLETION_MARKER
-    if marker.is_file():
-        logger.info("Custom checkpoint already cached at %s, skipping download", dest_dir)
-        return dest_dir
 
-    staging_dir = dest_dir.with_name(f"{dest_dir.name}.downloading.{os.getpid()}")
+    generation_id = _checkpoint_generation_id(plain_client, checkpoint_bucket, normalized_key)
+    prefix_cache_dir = cache_root / checkpoint_bucket / normalized_key
+    dest_dir = prefix_cache_dir / generation_id
+
+    if dest_dir.is_dir():
+        try:
+            _validate_checkpoint_dir(dest_dir)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            logger.warning("Cached custom checkpoint at %s is incomplete (%s); re-downloading", dest_dir, exc)
+            shutil.rmtree(dest_dir, ignore_errors=True)
+        else:
+            logger.info("Custom checkpoint already cached at %s, skipping download", dest_dir)
+            return dest_dir
+
+    prefix_cache_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = prefix_cache_dir / f"{generation_id}.downloading.{os.getpid()}"
     shutil.rmtree(staging_dir, ignore_errors=True)
     staging_dir.mkdir(parents=True, exist_ok=True)
     try:
@@ -223,16 +291,27 @@ def _setup_custom_checkpoint(
             raise FileNotFoundError(
                 f"No checkpoint files found under s3://{checkpoint_bucket}/{normalized_key}/"
             )
-        if not (staging_dir / _EXPORT_COMPLETION_MARKER).is_file():
-            raise FileNotFoundError(
-                f"Exported checkpoint s3://{checkpoint_bucket}/{normalized_key}/ is missing {_EXPORT_COMPLETION_MARKER}"
+        _validate_checkpoint_dir(staging_dir)
+
+        post_generation_id = _checkpoint_generation_id(plain_client, checkpoint_bucket, normalized_key)
+        if post_generation_id != generation_id:
+            raise RuntimeError(
+                f"Exported checkpoint s3://{checkpoint_bucket}/{normalized_key}/ changed during download "
+                f"({generation_id} -> {post_generation_id}); retry"
             )
+
         if dest_dir.exists():
             shutil.rmtree(dest_dir)
         staging_dir.rename(dest_dir)
     except BaseException:
         shutil.rmtree(staging_dir, ignore_errors=True)
         raise
+
+    for sibling in prefix_cache_dir.iterdir():
+        if sibling == dest_dir or ".downloading." in sibling.name:
+            continue
+        if sibling.is_dir():
+            shutil.rmtree(sibling, ignore_errors=True)
 
     logger.info("Downloaded %d checkpoint file(s) to %s", downloaded, dest_dir)
     return dest_dir
