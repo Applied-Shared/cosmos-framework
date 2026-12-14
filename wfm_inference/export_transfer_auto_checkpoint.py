@@ -254,19 +254,39 @@ def rebind_saved_config(config_path: Path, assets: StagedAssets) -> Path:
 def upload_export_dir(client: Any, output_dir: Path, bucket: str, output_prefix: str) -> int:
     """Upload a validated export directory to OCI with ``checkpoint.json`` last.
 
-    Removes any pre-existing remote ``checkpoint.json`` first so a re-export
-    cannot leave a stale completion marker visible while files are replaced.
+    Removes any pre-existing remote ``checkpoint.json`` first, deletes stale
+    objects under ``output_prefix`` that are absent from the new export, then
+    uploads all new files with ``checkpoint.json`` last.
     """
     files = validate_export_dir(output_dir)
     prefix = output_prefix.rstrip("/")
+    if not prefix:
+        raise ValueError("output_prefix must be non-empty")
     marker_key = f"{prefix}/{EXPORT_COMPLETION_MARKER}"
+    planned_uploads = [
+        (local_path, f"{prefix}/{local_path.relative_to(output_dir).as_posix()}")
+        for local_path in files
+    ]
+    new_keys = {key for _, key in planned_uploads}
+
     client.delete_object(Bucket=bucket, Key=marker_key)
-    for local_path in files:
-        relative = local_path.relative_to(output_dir).as_posix()
-        key = f"{prefix}/{relative}"
+
+    stale_keys: list[str] = []
+    paginator = client.get_paginator("list_objects_v2")
+    for page in paginator.paginate(Bucket=bucket, Prefix=f"{prefix}/"):
+        for obj in page.get("Contents", []):
+            key = obj["Key"]
+            if key not in new_keys:
+                stale_keys.append(key)
+    for stale_key in stale_keys:
+        client.delete_object(Bucket=bucket, Key=stale_key)
+    if stale_keys:
+        logger.info("Deleted %d stale object(s) under s3://%s/%s/", len(stale_keys), bucket, prefix)
+
+    for local_path, key in planned_uploads:
         client.upload_file(str(local_path), bucket, key)
-    logger.info("Uploaded %d export file(s) to s3://%s/%s/", len(files), bucket, prefix)
-    return len(files)
+    logger.info("Uploaded %d export file(s) to s3://%s/%s/", len(planned_uploads), bucket, prefix)
+    return len(planned_uploads)
 
 
 def build_render_config_env(

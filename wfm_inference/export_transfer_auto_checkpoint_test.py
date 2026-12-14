@@ -142,6 +142,42 @@ def test_upload_export_dir_deletes_stale_marker_before_uploading(tmp_path: Path)
     assert call_order[-1] == "upload:exports/run1/iter_200/checkpoint.json"
 
 
+def test_upload_export_dir_deletes_stale_files_absent_from_new_export(tmp_path: Path) -> None:
+    export_dir = tmp_path / "export"
+    export_dir.mkdir()
+    (export_dir / "config.json").write_text("{}")
+    (export_dir / "model.safetensors").write_bytes(b"weights")
+    (export_dir / EXPORT_COMPLETION_MARKER).write_text("{}")
+
+    call_order: list[str] = []
+    client = MagicMock()
+    paginator = MagicMock()
+    paginator.paginate.return_value = [
+        {
+            "Contents": [
+                {"Key": "exports/run1/iter_200/config.json"},
+                {"Key": "exports/run1/iter_200/model.safetensors"},
+                {"Key": "exports/run1/iter_200/lidar_vae/config.json"},
+                {"Key": "exports/run1/iter_200/lidar_vae/diffusion_pytorch_model.safetensors"},
+            ]
+        }
+    ]
+    client.get_paginator.return_value = paginator
+    client.delete_object.side_effect = lambda **kwargs: call_order.append(f"delete:{kwargs['Key']}")
+    client.upload_file.side_effect = lambda local, bucket, key: call_order.append(f"upload:{key}")
+
+    upload_export_dir(client, export_dir, "sensor-sim-wfm", "exports/run1/iter_200/")
+
+    assert call_order == [
+        "delete:exports/run1/iter_200/checkpoint.json",
+        "delete:exports/run1/iter_200/lidar_vae/config.json",
+        "delete:exports/run1/iter_200/lidar_vae/diffusion_pytorch_model.safetensors",
+        "upload:exports/run1/iter_200/config.json",
+        "upload:exports/run1/iter_200/model.safetensors",
+        "upload:exports/run1/iter_200/checkpoint.json",
+    ]
+
+
 def test_build_render_config_env_sets_bundle_and_all_phase_checkpoints(tmp_path: Path) -> None:
     from wfm_inference.export_transfer_auto_checkpoint import (
         PHASE_CHECKPOINT_ENV_VARS,
