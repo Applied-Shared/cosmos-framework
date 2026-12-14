@@ -14,6 +14,7 @@ Ported from cosmos-transfer2.5. Key differences from 2.5:
   key was multiview-specific and is dropped.
 """
 
+import hashlib
 import json
 import logging
 import os
@@ -24,6 +25,7 @@ from pathlib import Path
 
 import boto3
 import botocore.config
+import botocore.exceptions
 import ray
 
 logger = logging.getLogger(__name__)
@@ -137,6 +139,198 @@ def _remap_hf_snapshot(
     if not expected_snapshot.exists():
         shutil.copytree(str(actual_snapshot), str(expected_snapshot), symlinks=True)
         logger.info("Remapped %s: %s -> %s", repo, actual_revision[:8], expected_revision[:8])
+
+
+_EXPORT_COMPLETION_MARKER = "checkpoint.json"
+
+
+def _resolve_hf_cache_config(base_config: dict) -> tuple[str, str, list[dict], str | None] | None:
+    """Extract ``(bucket, prefix, snapshots, region)`` for the HF hub cache, if configured.
+
+    Supports both the explicit ``hf_cache_bucket``/``hf_cache_prefix``/``hf_snapshots``
+    schema and the ``cosmos3_transfer_auto_multiview_inference.yaml`` schema
+    (``checkpoint_bucket``/``checkpoint_prefix``/``checkpoint_repository``/``checkpoint_revision``).
+    """
+    if base_config.get("hf_cache_bucket") and base_config.get("hf_cache_prefix"):
+        return (
+            base_config["hf_cache_bucket"],
+            base_config["hf_cache_prefix"],
+            base_config.get("hf_snapshots", []),
+            base_config.get("hf_cache_region"),
+        )
+    if (
+        base_config.get("checkpoint_bucket")
+        and base_config.get("checkpoint_prefix")
+        and base_config.get("checkpoint_repository")
+        and base_config.get("checkpoint_revision")
+    ):
+        return (
+            base_config["checkpoint_bucket"],
+            base_config["checkpoint_prefix"],
+            [
+                {
+                    "repo": base_config["checkpoint_repository"],
+                    "revision": base_config["checkpoint_revision"],
+                }
+            ],
+            base_config.get("hf_cache_region") or base_config.get("checkpoint_region"),
+        )
+    return None
+
+
+def _checkpoint_generation_id(
+    plain_client: "boto3.client",
+    checkpoint_bucket: str,
+    normalized_key: str,
+) -> str:
+    """Return a stable cache generation token from the remote ``checkpoint.json`` metadata."""
+    marker_key = f"{normalized_key}/{_EXPORT_COMPLETION_MARKER}"
+    try:
+        head = plain_client.head_object(Bucket=checkpoint_bucket, Key=marker_key)
+    except botocore.exceptions.ClientError as exc:
+        code = str(exc.response.get("Error", {}).get("Code", ""))
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if code in {"404", "NoSuchKey", "NotFound"} or status == 404:
+            raise FileNotFoundError(
+                f"Exported checkpoint s3://{checkpoint_bucket}/{normalized_key}/ is missing {_EXPORT_COMPLETION_MARKER}"
+            ) from exc
+        raise
+
+    etag = str(head.get("ETag", "")).strip('"')
+    last_modified = head.get("LastModified")
+    last_modified_str = last_modified.isoformat() if hasattr(last_modified, "isoformat") else str(last_modified or "")
+    version_id = str(head.get("VersionId", ""))
+    if not (etag or last_modified_str or version_id):
+        raise RuntimeError(
+            f"head_object returned no generation metadata for s3://{checkpoint_bucket}/{marker_key}"
+        )
+    return hashlib.sha256(f"{etag}|{last_modified_str}|{version_id}".encode("utf-8")).hexdigest()[:16]
+
+
+def _validate_checkpoint_dir(checkpoint_dir: Path) -> None:
+    """Verify that a downloaded or cached export directory contains required model files."""
+    marker = checkpoint_dir / _EXPORT_COMPLETION_MARKER
+    if not marker.is_file():
+        raise FileNotFoundError(f"Exported checkpoint {checkpoint_dir} is missing {_EXPORT_COMPLETION_MARKER}")
+    config_json = checkpoint_dir / "config.json"
+    if not config_json.is_file():
+        raise FileNotFoundError(f"Exported checkpoint {checkpoint_dir} is missing config.json")
+    safetensors = list(checkpoint_dir.glob("*.safetensors"))
+    if not safetensors:
+        raise FileNotFoundError(f"Exported checkpoint {checkpoint_dir} contains no .safetensors files")
+    index_json = checkpoint_dir / "model.safetensors.index.json"
+    if index_json.is_file():
+        index_data = json.loads(index_json.read_text(encoding="utf-8"))
+        weight_map = index_data.get("weight_map") if isinstance(index_data, dict) else None
+        if not isinstance(weight_map, dict) or not weight_map:
+            raise ValueError(f"Invalid weight_map in {index_json}")
+        missing_shards = sorted(
+            {shard for shard in weight_map.values() if not (checkpoint_dir / shard).is_file()}
+        )
+        if missing_shards:
+            raise FileNotFoundError(
+                f"Exported checkpoint {checkpoint_dir} is missing indexed shard(s): {', '.join(missing_shards)}"
+            )
+
+
+def _setup_custom_checkpoint(
+    plain_client: "boto3.client",
+    cached_client: "boto3.client",
+    checkpoint_bucket: str,
+    checkpoint_key: str,
+    cache_root: Path,
+    logger: "logging.Logger",
+) -> Path:
+    """Download an exported Transfer-Auto HF checkpoint directory from OCI.
+
+    Keys the local worker cache by the remote ``checkpoint.json`` publication
+    generation (ETag + LastModified) so re-exports to the same prefix invalidate
+    warm worker caches. Validates required export artifacts both before reusing
+    a cached directory and before atomically promoting a fresh download.
+    """
+    import shutil
+
+    normalized_key = checkpoint_key.strip("/")
+    if not normalized_key:
+        raise ValueError("checkpoint_key must be a non-empty OCI prefix")
+
+    generation_id = _checkpoint_generation_id(plain_client, checkpoint_bucket, normalized_key)
+    prefix_cache_dir = cache_root / checkpoint_bucket / normalized_key
+    dest_dir = prefix_cache_dir / generation_id
+
+    if dest_dir.is_dir():
+        try:
+            _validate_checkpoint_dir(dest_dir)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+            logger.warning("Cached custom checkpoint at %s is incomplete (%s); re-downloading", dest_dir, exc)
+            shutil.rmtree(dest_dir, ignore_errors=True)
+        else:
+            logger.info("Custom checkpoint already cached at %s, skipping download", dest_dir)
+            return dest_dir
+
+    prefix_cache_dir.mkdir(parents=True, exist_ok=True)
+    staging_dir = prefix_cache_dir / f"{generation_id}.downloading.{os.getpid()}"
+    shutil.rmtree(staging_dir, ignore_errors=True)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        logger.info("Downloading custom checkpoint from s3://%s/%s/", checkpoint_bucket, normalized_key)
+        paginator = plain_client.get_paginator("list_objects_v2")
+        downloaded = 0
+        for page in paginator.paginate(Bucket=checkpoint_bucket, Prefix=f"{normalized_key}/"):
+            for obj in page.get("Contents", []):
+                key = obj["Key"]
+                relative = key[len(normalized_key) :].lstrip("/")
+                if not relative:
+                    continue
+                target = staging_dir / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                cached_client.download_file(checkpoint_bucket, key, str(target))
+                downloaded += 1
+
+        if downloaded == 0:
+            raise FileNotFoundError(
+                f"No checkpoint files found under s3://{checkpoint_bucket}/{normalized_key}/"
+            )
+        _validate_checkpoint_dir(staging_dir)
+
+        post_generation_id = _checkpoint_generation_id(plain_client, checkpoint_bucket, normalized_key)
+        if post_generation_id != generation_id:
+            raise RuntimeError(
+                f"Exported checkpoint s3://{checkpoint_bucket}/{normalized_key}/ changed during download "
+                f"({generation_id} -> {post_generation_id}); retry"
+            )
+
+        if dest_dir.exists():
+            shutil.rmtree(dest_dir)
+        staging_dir.rename(dest_dir)
+    except BaseException:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+
+    for sibling in prefix_cache_dir.iterdir():
+        if sibling == dest_dir or ".downloading." in sibling.name:
+            continue
+        if sibling.is_dir():
+            shutil.rmtree(sibling, ignore_errors=True)
+
+    logger.info("Downloaded %d checkpoint file(s) to %s", downloaded, dest_dir)
+    return dest_dir
+
+
+def _default_checkpoint_path(base_config: dict, hf_cache_dir: Path | None = None) -> str:
+    """Return the stock checkpoint path or alias when no custom OCI checkpoint_key is set.
+
+    When ``checkpoint_repository`` and ``checkpoint_revision`` are configured
+    (the Transfer-Auto workload schema), resolves the local HF snapshot directory
+    under ``hf_cache_dir`` because Transfer-Auto has no short registry alias.
+    """
+    if base_config.get("checkpoint_path"):
+        return str(base_config["checkpoint_path"])
+    repo = base_config.get("checkpoint_repository")
+    revision = base_config.get("checkpoint_revision")
+    if repo and revision and hf_cache_dir is not None:
+        return str(hf_cache_dir / ("models--" + str(repo).replace("/", "--")) / "snapshots" / str(revision))
+    return "Cosmos3-Nano"
 
 
 _OCI_ENDPOINT_REGION_RE = re.compile(r"objectstorage\.[a-z0-9-]+\.oraclecloud\.com")
@@ -256,36 +450,54 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
             )
         return _plain_clients[key]
 
-    hf_cache_region = base_config.get("hf_cache_region")
-    hf_plain = plain_client_for(hf_cache_region)
-    if get_readonly_boto_client is not None:
-        try:
-            cached_client = get_readonly_boto_client(region_name=hf_cache_region) if hf_cache_region else get_readonly_boto_client()
-        except TypeError:
-            # Older SDK: no region_name kwarg. Fall back to argless call — HF cache
-            # download works but may be routed through the default region.
-            cached_client = get_readonly_boto_client()
-    else:
+    def cached_client_for(region: str | None, fallback_client: "boto3.client") -> "boto3.client":
+        if get_readonly_boto_client is not None:
+            try:
+                return get_readonly_boto_client(region_name=region) if region else get_readonly_boto_client()
+            except TypeError:
+                return get_readonly_boto_client()
         logger.warning(
-            "lilypad SDK not installed; falling back to plain boto3 client for HF cache downloads"
+            "lilypad SDK not installed; falling back to plain boto3 client for cached downloads"
         )
-        cached_client = hf_plain
+        return fallback_client
 
     hf_cache_dir = Path(os.environ.get("HF_HUB_CACHE", Path.home() / ".cache" / "huggingface" / "hub"))
 
-    _setup_hf_cache(
-        hf_plain,
-        cached_client,
-        base_config["hf_cache_bucket"],
-        base_config["hf_cache_prefix"],
-        hf_cache_dir,
-        base_config["hf_snapshots"],
-        logger,
-    )
+    hf_cache_cfg = _resolve_hf_cache_config(base_config)
+    if hf_cache_cfg is not None:
+        hf_bucket, hf_prefix, hf_snapshots, hf_region = hf_cache_cfg
+        hf_plain = plain_client_for(hf_region)
+        hf_cached = cached_client_for(hf_region, hf_plain)
+        _setup_hf_cache(
+            hf_plain,
+            hf_cached,
+            hf_bucket,
+            hf_prefix,
+            hf_cache_dir,
+            hf_snapshots,
+            logger,
+        )
     os.environ["HF_HUB_OFFLINE"] = "1"
 
     num_gpus = base_config.get("num_gpus", 1)
-    checkpoint_path = base_config.get("checkpoint_path", "Cosmos3-Nano")
+    if base_config.get("checkpoint_key"):
+        checkpoint_bucket = base_config.get("checkpoint_bucket")
+        if not checkpoint_bucket:
+            raise ValueError("checkpoint_bucket is required when checkpoint_key is set")
+        checkpoint_region = base_config.get("checkpoint_region") or base_config.get("hf_cache_region")
+        checkpoint_plain = plain_client_for(checkpoint_region)
+        checkpoint_cached = cached_client_for(checkpoint_region, checkpoint_plain)
+        custom_dir = _setup_custom_checkpoint(
+            checkpoint_plain,
+            checkpoint_cached,
+            checkpoint_bucket,
+            base_config["checkpoint_key"],
+            _WORKER_CACHE_DIR / "custom_checkpoints",
+            logger,
+        )
+        checkpoint_path = str(custom_dir)
+    else:
+        checkpoint_path = _default_checkpoint_path(base_config, hf_cache_dir)
     parallelism_preset = base_config.get("parallelism_preset", "latency")
     parallelism_axes = _parallelism_axis_flags(base_config)
     seed = base_config.get("seed", 2026)
