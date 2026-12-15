@@ -1054,19 +1054,17 @@ def test_joint_entry_rejects_lidar_clock_mismatch(
         entry.prepare_joint_batch(model, sample, [], [], None)
 
 
-@pytest.mark.parametrize("fps", [30, 24])
+@pytest.mark.parametrize("fps,archive_stride,should_pass", [(30, 3, True), (10, 1, True), (24, 3, False)])
 def test_joint_entry_places_sweeps_on_the_sample_camera_clock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fps: int
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fps: int, archive_stride: int, should_pass: bool
 ) -> None:
     monkeypatch.setattr(OmniSampleArgs, "vision_size", property(lambda self: (2, 2)))
-    # Validation pins joint samples to 30 fps; a programmatic caller can still hand over another clock.
     sample = _sample(tmp_path, **_joint(tmp_path)).model_copy(update={"fps": fps})
     requested: list[int] = []
 
     def load_mads_archive(model: Any, lidar: Any, *, max_frames: int) -> tuple[str, torch.Tensor, torch.Tensor]:
-        # A rangemap archive records every sweep's source frame on the 30 fps camera clock.
         requested.append(max_frames)
-        return "clip.tar", torch.zeros(3, max_frames, 2, 2), torch.arange(max_frames) * 3
+        return "clip.tar", torch.zeros(3, max_frames, 2, 2), torch.arange(max_frames) * archive_stride
 
     monkeypatch.setattr(entry, "load_lidar_control", load_mads_archive)
     model = cast(
@@ -1075,9 +1073,10 @@ def test_joint_entry_places_sweeps_on_the_sample_camera_clock(
     )
     controls = [torch.zeros(3, 33, 2, 2, dtype=torch.uint8) for _ in range(2)]  # list[[3,F,H,W]]
     expected_sweeps = round(sample.num_frames * 10 / fps)
-    if fps == 30:
+    if should_pass:
         batch = entry.prepare_joint_batch(model, sample, controls, [None, None], ["front", "left"])
         assert batch["lidar"][0].shape[1] == expected_sweeps
+        assert batch["fps"].item() == float(fps)
     else:
         with pytest.raises(ValueError, match="source IDs must align"):
             entry.prepare_joint_batch(model, sample, controls, [None, None], ["front", "left"])
@@ -1499,6 +1498,7 @@ def test_concurrent_view_saves_return_files_in_camera_order(tmp_path: Path, monk
 
 def test_sweep_ids_follow_the_camera_clock() -> None:
     assert entry.joint_lidar_sweep_ids(4, camera_fps=30.0, lidar_fps=10.0).tolist() == [0, 3, 6, 9]
+    assert entry.joint_lidar_sweep_ids(4, camera_fps=10.0, lidar_fps=10.0).tolist() == [0, 1, 2, 3]
     # A non-integral ratio still rounds each sweep onto the camera clock.
     assert entry.joint_lidar_sweep_ids(4, camera_fps=25.0, lidar_fps=10.0).tolist() == [0, 2, 5, 8]
     with pytest.raises(ValueError, match="positive"):

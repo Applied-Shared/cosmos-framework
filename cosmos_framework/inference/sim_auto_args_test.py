@@ -396,7 +396,8 @@ def test_lidar_sweep_count_without_a_prefix(
 @pytest.mark.parametrize(
     "field,value,message",
     [
-        ("fps", 24, "requires fps=30 to match the trained source-frame clock"),
+        ("fps", 24, "requires fps to be an integer multiple of lidar_fps=10"),
+        ("fps", 5, "requires fps to be an integer multiple of lidar_fps=10"),
         ("normalize_cfg", True, "requires normalize_cfg=False"),
     ],
 )
@@ -408,6 +409,17 @@ def test_joint_sample_refuses_off_contract_options(
     OmniSampleOverrides(**joint).build_sample(model_config=model_config)
     with pytest.raises(ValueError, match=message):
         OmniSampleOverrides(**{**joint, field: value}).build_sample(model_config=model_config)
+
+
+@pytest.mark.parametrize("fps", [10, 30])
+def test_joint_sample_accepts_camera_fps_aligned_with_lidar_fps(
+    sample_input: dict[str, Any], model_config: SimpleNamespace, fps: int
+) -> None:
+    model_config.lidar_tokenizer = object()
+    model_config.lidar_fps = 10.0
+    joint = _with_lidar(sample_input)
+    sample = OmniSampleOverrides(**{**joint, "fps": fps}).build_sample(model_config=model_config)
+    assert sample.fps == fps
 
 
 @pytest.mark.parametrize("joint", [False, True])

@@ -67,6 +67,7 @@ class SharedLidarInputTests(unittest.TestCase):
 
     def test_tensor_timeline_reaches_output_saver(self):
         clip, _ = self.load(self.frames)
+        self.assertEqual(_tensor_lidar_frame_ids(5, camera_fps=10, lidar_fps=10).tolist(), [0, 1, 2, 3, 4])
         ids = _tensor_lidar_frame_ids(5, camera_fps=30, lidar_fps=10)
         self.assertEqual(ids.tolist(), [0, 3, 6, 9, 12])
         output = Path(self.directory.name) / "lidar.safetensors"

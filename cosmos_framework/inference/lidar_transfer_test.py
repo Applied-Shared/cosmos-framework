@@ -55,6 +55,7 @@ def test_joint_sweep_count_follows_the_camera_clock() -> None:
     """Training is 200 camera frames at 30 fps against 67 sweeps; a wrong ratio is invisible to shape checks."""
     assert joint_lidar_num_sweeps(200, camera_fps=30, lidar_fps=10) == 67
     assert joint_lidar_num_sweeps(93, camera_fps=30, lidar_fps=10) == 31
+    assert joint_lidar_num_sweeps(93, camera_fps=10, lidar_fps=10) == 93
     # Never degenerate to zero sweeps for a short clip.
     assert joint_lidar_num_sweeps(1, camera_fps=30, lidar_fps=10) == 1
 

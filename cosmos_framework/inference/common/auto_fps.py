@@ -3,9 +3,25 @@
 
 """Repository-owned camera FPS policy for Auto inference; no checkpoint edits required."""
 
+import math
 from typing import Any
 
 from cosmos_framework.inference.common.multiview_captions import JOINT_CAM_LIDAR_TASK, exported_caption_task
+
+JOINT_DEFAULT_LIDAR_FPS = 10.0
+
+
+def resolved_joint_lidar_fps(config: Any) -> float:
+    """Return the LiDAR sweep rate for joint camera+LiDAR inference."""
+    return float(getattr(config, "lidar_fps", None) or JOINT_DEFAULT_LIDAR_FPS)
+
+
+def is_valid_joint_camera_fps(camera_fps: float, lidar_fps: float) -> bool:
+    """Return True when camera_fps is a positive integer multiple of lidar_fps."""
+    if not (math.isfinite(camera_fps) and math.isfinite(lidar_fps)) or camera_fps <= 0 or lidar_fps <= 0:
+        return False
+    stride = camera_fps / lidar_fps
+    return stride >= 1 and math.isclose(stride, round(stride))
 
 
 def auto_camera_fps(metadata: Any, *, repository: str | None = None) -> int | None:
