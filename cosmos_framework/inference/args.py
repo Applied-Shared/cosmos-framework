@@ -36,6 +36,7 @@ from cosmos_framework.inference.common.args import (
     _deep_merge,
     download_file,
 )
+from cosmos_framework.inference.common.auto_fps import is_valid_joint_camera_fps, resolved_joint_lidar_fps
 from cosmos_framework.inference.common.config import CONFIG_DIR, PACKAGE_DIR, deserialize_config_dict
 from cosmos_framework.utils import log
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
@@ -626,10 +627,12 @@ class VisionDataOverrides(OverridesBase, _VisionDataBase):
     aspect ratio; all other modes default to 16:9."""
     fps: Fps | None = None
     """Model conditioning frames per second. Recommended range [10, 30]; quality may be degraded outside
-    of this range. Released Auto camera models require 30 (also their default); use output_fps for playback."""
+    of this range. Auto camera models default to 30 when omitted; explicit values are allowed for RGB-only
+    generation and for joint RGB/LiDAR when fps is an integer multiple of lidar_fps (for example 10 or 30
+    at 10 Hz LiDAR)."""
     output_fps: pydantic.PositiveInt | None = None
     """Saved video playback FPS for Auto RGB-only generation; defaults to fps. Does not resample frames
-    or change model conditioning. Joint RGB/LiDAR currently requires output_fps == fps. Unsupported
+    or change model conditioning. Joint RGB/LiDAR requires output_fps == fps. Unsupported
     for other models and LiDAR-only generation."""
     num_frames: pydantic.PositiveInt | None = None
     """Number of vision frames.
@@ -1580,6 +1583,7 @@ class TransferDataOverrides(OverridesBase, _TransferDataBase):
         sample_meta: SampleMeta,
         *,
         user_fields: frozenset[str] | None = None,
+        configured_fields: frozenset[str] | None = None,
     ):
         self = cast("SampleDataOverrides", self)
         # ``control_guidance`` is a required float in ``TransferDataArgs``.
@@ -1726,9 +1730,10 @@ class TransferDataOverrides(OverridesBase, _TransferDataBase):
         # single-view WSM defaults would change num_frames from 93 to 101 and
         # control_guidance from 1.0 to 3.0, enabling an additional control-CFG pass.
         # Keep the single-view defaults scoped to single-view samples.
+        effective_fields = configured_fields if configured_fields is not None else user_fields
         if self.is_joint_cam_lidar_transfer:
             for field, value in self._JOINT_CAM_LIDAR_DEFAULTS.items():
-                if user_fields is None or field not in user_fields:
+                if effective_fields is None or field not in effective_fields:
                     setattr(self, field, value)
             return
         if len(hints) == 1 and self.multiview is None and not self.autoregressive:
@@ -2065,16 +2070,18 @@ def check_auto_fps_options(sample: "OmniSampleOverrides | OmniSampleArgs", confi
         if sample.output_fps is not None:
             raise ValueError("output_fps is only supported for identified Auto camera models with multiview inputs.")
         return
-    if sample.fps != camera_fps:
-        raise ValueError(
-            f"This Auto checkpoint requires model conditioning fps={camera_fps}, got fps={sample.fps}. "
-            f"For RGB-only playback at {sample.fps} FPS, omit --fps and use --output-fps {sample.fps} "
-            "(JSON: output_fps). Keep the synchronized input frames unchanged."
-        )
-    if sample.output_fps is not None and sample.output_fps != camera_fps:
+    effective_fps = sample.fps if sample.fps is not None else camera_fps
+    if sample.is_joint_cam_lidar_transfer:
+        lidar_fps = resolved_joint_lidar_fps(config)
+        if not is_valid_joint_camera_fps(float(effective_fps), lidar_fps):
+            raise ValueError(
+                f"Joint RGB/LiDAR inference requires fps to be an integer multiple of lidar_fps={lidar_fps:g}, "
+                f"got fps={effective_fps}."
+            )
+    if sample.output_fps is not None and sample.output_fps != effective_fps:
         if sample.is_joint_cam_lidar_transfer:
             raise ValueError(
-                "Joint RGB/LiDAR retiming is not supported: output_fps must equal fps=30 to preserve "
+                f"Joint RGB/LiDAR retiming is not supported: output_fps must equal fps={effective_fps} to preserve "
                 "camera/sweep synchronization. Use different output_fps only for RGB-only Auto generation."
             )
         if sample.enable_sound or sample.sound_path is not None:
@@ -2119,10 +2126,11 @@ def check_causal_multiview_options(sample: "OmniSampleOverrides", config: Any) -
     if sample.is_joint_cam_lidar_transfer:
         if getattr(config, "lidar_tokenizer", None) is None:
             raise ValueError("Joint generation requires a checkpoint with a LiDAR tokenizer.")
-        source_fps = TransferDataOverrides._JOINT_CAM_LIDAR_DEFAULTS["fps"]
-        if sample.fps != source_fps:
+        lidar_fps = resolved_joint_lidar_fps(config)
+        if sample.fps is None or not is_valid_joint_camera_fps(float(sample.fps), lidar_fps):
             raise ValueError(
-                f"Causal joint RGB/LiDAR inference requires fps={source_fps} to match the trained source-frame clock."
+                f"Causal joint RGB/LiDAR inference requires fps to be an integer multiple of lidar_fps={lidar_fps:g}, "
+                f"got fps={sample.fps}."
             )
         if sample.normalize_cfg:
             raise ValueError("Joint inference requires normalize_cfg=False.")
@@ -2313,9 +2321,9 @@ class OmniSampleOverrides(
             if "guidance" not in configured and getattr(model_config, "fixed_step_sampler_config", None) is not None:
                 self.guidance = 1.0
 
-        # Auto's released camera clock is fixed, but the shared interface remains variable-FPS
-        # for other models. Only omitted FPS gets defaulted; sample/CLI/custom-defaults values
-        # must pass validation rather than being silently replaced.
+        # Auto's default camera clock is 30 FPS when omitted, while explicit sample/CLI/custom-defaults
+        # values are preserved for post-trained checkpoints (for example 10 FPS cameras and 10 Hz LiDAR)
+        # and validated by check_auto_fps_options.
         auto_fps = getattr(model_config, "_auto_camera_fps", None)
         if auto_fps is not None and self.multiview is not None:
             if "fps" not in configured or self.fps is None:
@@ -2371,7 +2379,12 @@ class OmniSampleOverrides(
 
         # Before the transfer defaults populate lidar.num_conditional_sweeps.
         check_causal_multiview_lidar_prefix_options(self, model_config)
-        self._build_transfer_data(model_config=model_config, sample_meta=sample_meta, user_fields=user_fields)
+        self._build_transfer_data(
+            model_config=model_config,
+            sample_meta=sample_meta,
+            user_fields=user_fields,
+            configured_fields=configured,
+        )
 
         self._apply_sf_dmd_transfer_inference_contract(model_config=model_config, user_fields=user_fields)
 

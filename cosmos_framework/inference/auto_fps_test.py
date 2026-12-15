@@ -15,7 +15,12 @@ import torch
 import tyro
 from torch.utils._pytree import tree_flatten
 
-from cosmos_framework.inference.args import OmniSampleArgs, OmniSampleOverrides, check_auto_fps_options
+from cosmos_framework.inference.args import (
+    OmniSampleArgs,
+    OmniSampleOverrides,
+    _load_modality_defaults,
+    check_auto_fps_options,
+)
 from cosmos_framework.inference.common.auto_fps import auto_camera_fps
 from cosmos_framework.inference.inference import OmniInference
 from cosmos_framework.inference.multiview import get_multiview_sample_data
@@ -74,7 +79,7 @@ def test_auto_defaults_and_output_only_change(
 
 
 @pytest.mark.parametrize("source", ["request", "cli", "defaults"])
-def test_explicit_bad_fps_is_not_silently_overwritten(
+def test_explicit_fps_is_preserved_from_all_sources(
     tmp_path: Path, request_data: dict[str, Any], model_config: SimpleNamespace, source: str
 ) -> None:
     data = dict(request_data)
@@ -85,13 +90,12 @@ def test_explicit_bad_fps_is_not_silently_overwritten(
         cli = tyro.cli(OmniSampleOverrides, args=["--fps", "10"])
     else:
         defaults = tmp_path / "defaults.json"
-        defaults.write_text(json.dumps({"fps": 10}))
+        defaults.write_text(json.dumps(_load_modality_defaults("multiview") | {"fps": 10}))
         data["defaults_file"] = str(defaults)
     input_file = tmp_path / "input.jsonl"
     input_file.write_text(json.dumps(data) + "\n")
-    sample = OmniSampleOverrides.from_files([input_file], overrides=cli)[0]
-    with pytest.raises(ValueError, match="requires model conditioning fps=30.*--output-fps 10"):
-        sample.build_sample(model_config=model_config)
+    sample = OmniSampleOverrides.from_files([input_file], overrides=cli)[0].build_sample(model_config=model_config)
+    assert (sample.fps, sample.output_fps, sample.video_output_fps) == (10, 10, 10)
 
 
 def test_cli_output_fps_and_cli_precedence(
@@ -112,8 +116,21 @@ def test_joint_and_lidar_only_clocks(
     joint = request_data | {"lidar": {"control_path": str(control)}}
     sample = OmniSampleOverrides(**joint).build_sample(model_config=model_config)
     assert (sample.fps, sample.output_fps) == (30, 30)
+    sample_10 = OmniSampleOverrides(**joint, fps=10).build_sample(model_config=model_config)
+    assert (sample_10.fps, sample_10.output_fps, sample_10.video_output_fps) == (10, 10, 10)
+    sample_10_explicit = OmniSampleOverrides(**joint, fps=10, output_fps=10).build_sample(model_config=model_config)
+    assert (sample_10_explicit.fps, sample_10_explicit.output_fps) == (10, 10)
+    defaults = tmp_path / "joint_defaults.json"
+    defaults.write_text(json.dumps(_load_modality_defaults("multiview") | {"fps": 10}))
+    sample_10_defaults = OmniSampleOverrides(**joint, defaults_file=defaults).build_sample(model_config=model_config)
+    assert (sample_10_defaults.fps, sample_10_defaults.output_fps) == (10, 10)
     with pytest.raises(ValueError, match="Joint RGB/LiDAR retiming is not supported"):
         OmniSampleOverrides(**joint, output_fps=10).build_sample(model_config=model_config)
+    with pytest.raises(ValueError, match="Joint RGB/LiDAR retiming is not supported"):
+        OmniSampleOverrides(**joint, fps=10, output_fps=30).build_sample(model_config=model_config)
+    for bad_fps in (5, 24):
+        with pytest.raises(ValueError, match="integer multiple of lidar_fps=10"):
+            OmniSampleOverrides(**joint, fps=bad_fps).build_sample(model_config=model_config)
     lidar_only = {key: value for key, value in joint.items() if key not in {"wsm", "multiview"}}
     sample = OmniSampleOverrides(**lidar_only, fps=10).build_sample(model_config=model_config)
     assert sample.fps == 10
@@ -134,10 +151,21 @@ def test_other_models_keep_existing_fps_behavior(
         OmniSampleOverrides(**request_data, fps=fps, output_fps=10).build_sample(model_config=model_config)
 
 
-def test_modified_built_sample_is_also_validated(request_data: dict[str, Any], model_config: SimpleNamespace) -> None:
+def test_modified_built_sample_is_also_validated(
+    tmp_path: Path, request_data: dict[str, Any], model_config: SimpleNamespace
+) -> None:
     sample = OmniSampleOverrides(**request_data).build_sample(model_config=model_config)
-    with pytest.raises(ValueError, match="requires model conditioning fps=30"):
-        check_auto_fps_options(sample.model_copy(update={"fps": 10}), model_config)
+    check_auto_fps_options(sample.model_copy(update={"fps": 10, "output_fps": 10}), model_config)
+    control = tmp_path / "lidar.tar"
+    control.touch()
+    joint_sample = OmniSampleOverrides(**(request_data | {"lidar": {"control_path": str(control)}})).build_sample(
+        model_config=model_config
+    )
+    check_auto_fps_options(joint_sample.model_copy(update={"fps": 10, "output_fps": 10}), model_config)
+    with pytest.raises(ValueError, match="integer multiple of lidar_fps=10"):
+        check_auto_fps_options(joint_sample.model_copy(update={"fps": 24, "output_fps": 24}), model_config)
+    with pytest.raises(ValueError, match="Joint RGB/LiDAR retiming is not supported"):
+        check_auto_fps_options(joint_sample.model_copy(update={"fps": 10, "output_fps": 30}), model_config)
 
 
 def test_identification_is_not_a_path_or_architecture_guess() -> None:
@@ -177,6 +205,17 @@ def test_output_fps_does_not_change_model_batch_or_caption_clock(
         else:
             assert left == right
     assert batches[1]["fps"].item() == batches[1]["conditioning_fps"].item() == 30
+    sample_10 = OmniSampleOverrides(**request_data, fps=10, output_fps=10).build_sample(model_config=model_config)
+    batch_10 = get_multiview_sample_data(
+        sample_10,
+        model,
+        device="cpu",
+        condition_frames=[None],
+        control_frames=[control],
+        view_prompts=["[0s-3s] A car follows the road."],
+    )
+    assert batch_10["fps"].item() == batch_10["conditioning_fps"].item() == 10
+    assert sample_10.duration == pytest.approx(3.3)
 
 
 def test_real_rgb_and_wsm_saver_preserves_frames_at_output_fps(

@@ -36,6 +36,7 @@ from cosmos_framework.data.generator.multiview.caption_chunks import caption_chu
 from cosmos_framework.data.generator.sequence_packing import SequencePlan
 from cosmos_framework.inference.args import ConditionVisionMode, LidarTransferArgs
 from cosmos_framework.inference.common.args import IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+from cosmos_framework.inference.common.auto_fps import JOINT_DEFAULT_LIDAR_FPS
 from cosmos_framework.inference.multiview import load_multiview_caption_chunks_per_view
 from cosmos_framework.inference.transfer import _resolve_transfer_seed, build_control_cfg_postprocess
 from cosmos_framework.inference.vision import (
@@ -82,9 +83,9 @@ __all__ = [
 
 _LIDAR_TENSOR_SUFFIXES = {".pt", ".pth"}
 JOINT_CAM_LIDAR_DATASET_NAME = "joint_cam_lidar_transfer"
-# LiDAR sweeps are recorded at 10 Hz. Read off the model config when it says so, since a
-# checkpoint trained at another rate would need a different sweep count for the same clip.
-JOINT_DEFAULT_LIDAR_FPS = 10.0
+# LiDAR sweeps default to 10 Hz (JOINT_DEFAULT_LIDAR_FPS imported from common.auto_fps).
+# Read off the model config when it says so, since a checkpoint trained at another rate
+# would need a different sweep count for the same clip.
 
 log = logging.getLogger(__name__)
 
@@ -113,7 +114,7 @@ class JointCamLidarGenerationOutput:
 
 
 def joint_lidar_num_sweeps(num_camera_frames: int, *, camera_fps: float, lidar_fps: float) -> int:
-    """Map camera frames on the 30 Hz clock to 10 Hz LiDAR sweeps."""
+    """Map camera frames at ``camera_fps`` to LiDAR sweeps at ``lidar_fps``."""
     if num_camera_frames < 1:
         raise ValueError(f"num_camera_frames must be positive, got {num_camera_frames}")
     if camera_fps <= 0 or lidar_fps <= 0:
