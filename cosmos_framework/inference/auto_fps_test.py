@@ -121,9 +121,13 @@ def test_joint_and_lidar_only_clocks(
     sample_10_explicit = OmniSampleOverrides(**joint, fps=10, output_fps=10).build_sample(model_config=model_config)
     assert (sample_10_explicit.fps, sample_10_explicit.output_fps) == (10, 10)
     defaults = tmp_path / "joint_defaults.json"
-    defaults.write_text(json.dumps(_load_modality_defaults("multiview") | {"fps": 10}))
+    defaults.write_text(
+        json.dumps(_load_modality_defaults("multiview") | {"fps": 10, "resolution": "720", "control_guidance": 3.0})
+    )
     sample_10_defaults = OmniSampleOverrides(**joint, defaults_file=defaults).build_sample(model_config=model_config)
     assert (sample_10_defaults.fps, sample_10_defaults.output_fps) == (10, 10)
+    assert sample_10_defaults.resolution == "480"
+    assert sample_10_defaults.control_guidance == 1.0
     with pytest.raises(ValueError, match="Joint RGB/LiDAR retiming is not supported"):
         OmniSampleOverrides(**joint, output_fps=10).build_sample(model_config=model_config)
     with pytest.raises(ValueError, match="Joint RGB/LiDAR retiming is not supported"):

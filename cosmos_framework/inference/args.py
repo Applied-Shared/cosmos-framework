@@ -1730,10 +1730,13 @@ class TransferDataOverrides(OverridesBase, _TransferDataBase):
         # single-view WSM defaults would change num_frames from 93 to 101 and
         # control_guidance from 1.0 to 3.0, enabling an additional control-CFG pass.
         # Keep the single-view defaults scoped to single-view samples.
-        effective_fields = configured_fields if configured_fields is not None else user_fields
         if self.is_joint_cam_lidar_transfer:
             for field, value in self._JOINT_CAM_LIDAR_DEFAULTS.items():
-                if effective_fields is None or field not in effective_fields:
+                if field == "fps":
+                    preserve = configured_fields if configured_fields is not None else user_fields
+                    if self.fps is None or preserve is None or field not in preserve:
+                        setattr(self, field, value)
+                elif user_fields is None or field not in user_fields:
                     setattr(self, field, value)
             return
         if len(hints) == 1 and self.multiview is None and not self.autoregressive:
