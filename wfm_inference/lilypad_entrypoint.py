@@ -98,6 +98,8 @@ def _apply_recipe_overrides(spec: dict, recipe_overrides: dict) -> None:
         if key == "prompt":
             spec["prompt"] = value
             spec.pop("prompt_path", None)
+        elif key == "multiview" and isinstance(spec.get("multiview"), dict) and isinstance(value, dict):
+            spec["multiview"] = {**spec["multiview"], **value}
         else:
             spec[key] = value
     if "num_frames" in spec and "max_frames" not in spec:
