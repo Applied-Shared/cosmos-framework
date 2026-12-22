@@ -67,6 +67,7 @@ from cosmos_framework.inference.vision import (
     load_conditioning_video,
     load_prompt_upsampling_image,
     pil_to_conditioning_frames,
+    probe_media_hw,
     resize_pil_image,
 )
 from cosmos_framework.model.generator.omni_mot_model import OmniMoTModel
@@ -78,6 +79,10 @@ from cosmos_framework.utils import log
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
 from cosmos_framework.utils.generator.host_threads import host_threads_per_local_rank, torch_host_threads
 from cosmos_framework.utils.generator.multiview import is_causal_multiview_config
+from cosmos_framework.utils.generator.video_preprocess import (
+    resize_multiview_output_video,
+    resolve_multiview_output_hw,
+)
 
 if TYPE_CHECKING:
     from cosmos_framework.configs.base.defaults.model_config import OmniMoTModelConfig
@@ -2696,10 +2701,23 @@ class OmniInference(Inference):
             raise ValueError(f"max_workers must be positive, got {max_workers}.")
 
         quality = sample_args.video_save_quality
+        output_size = getattr(sample_args.multiview, "output_size", "model")
         views = list(enumerate(zip(view_videos, sample_args.multiview.views, strict=True)))
 
         def save_view(indexed_view: tuple[int, tuple[torch.Tensor, MultiviewCameraArgs]]) -> Path:
             view_index, (view, camera) = indexed_view  # view: [C,F,H,W]
+            if output_size != "model":
+                source_path = camera.vision_path or camera.control_path
+                if source_path is None:
+                    raise ValueError(
+                        f"multiview.output_size={output_size!r} requires vision_path or control_path "
+                        f"for camera {camera.camera_key!r}."
+                    )
+                source_hw = probe_media_hw(Path(source_path), video_decoder="pyav")
+                target_hw = resolve_multiview_output_hw(
+                    source_hw, (int(view.shape[2]), int(view.shape[3])), output_size=output_size
+                )
+                view = resize_multiview_output_video(view, target_hw)
             safe_name = safe_multiview_camera_name(camera.camera_key, view_index)
             vision_file = output_dir / f"{prefix}_{safe_name}{sample_args.vision_extension}"
             ffmpeg_params = (

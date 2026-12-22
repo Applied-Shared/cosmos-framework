@@ -14,6 +14,7 @@ from PIL import Image
 from cosmos_framework.data.generator.sequence_packing import SequencePlan
 from cosmos_framework.data.generator.utils import VIDEO_RES_SIZE_INFO
 from cosmos_framework.utils.generator.host_threads import host_threads_per_local_rank, torch_host_threads
+from cosmos_framework.utils.generator.video_preprocess import MultiviewResizeMode, resize_tensor
 
 VideoDecoderBackend = Literal["torchcodec", "pyav"]
 
@@ -87,12 +88,23 @@ def _resize_and_center_crop(
     return frames
 
 
-def load_conditioning_image_pixels(image_path: Path, target_h: int, target_w: int) -> torch.Tensor:
+def load_conditioning_image_pixels(
+    image_path: Path,
+    target_h: int,
+    target_w: int,
+    *,
+    resize_mode: MultiviewResizeMode = "center_crop",
+) -> torch.Tensor:
     """Load an image as resized/cropped uint8 pixels in ``[3, H, W]``."""
     with image_path.open("rb") as f:
         img = Image.open(f).convert("RGB")
     img_tensor = torch.from_numpy(np.array(img)).permute(2, 0, 1).float().unsqueeze(0)  # [1,3,H,W]
-    img_tensor = _resize_and_center_crop(img_tensor, target_h, target_w)  # [1,3,target_h,target_w]
+    if resize_mode == "direct_resize":
+        img_tensor = resize_tensor(img_tensor, target_h, target_w)  # [1,3,target_h,target_w]
+    elif resize_mode == "center_crop":
+        img_tensor = _resize_and_center_crop(img_tensor, target_h, target_w)  # [1,3,target_h,target_w]
+    else:
+        raise ValueError(f"Unsupported resize_mode={resize_mode!r}; expected 'center_crop' or 'direct_resize'.")
     return img_tensor.squeeze(0).round().clamp(0, 255).to(torch.uint8)  # [3,target_h,target_w]
 
 
@@ -162,6 +174,7 @@ def load_conditioning_video(
     max_frames: int,
     *,
     keep: Literal["first", "last"] = "first",
+    resize_mode: MultiviewResizeMode = "center_crop",
 ) -> torch.Tensor:
     """Load video frames for conditioning; returns (3, T, H, W) in [-1, 1].
 
@@ -197,7 +210,12 @@ def load_conditioning_video(
             )  # [0,H,W,3]
         with torch_host_threads(num_threads):
             frames_tchw = frames.permute(0, 3, 1, 2).float()  # [T,3,H,W]
-            frames_resized = _resize_and_center_crop(frames_tchw, target_h, target_w)  # [T,3,target_h,target_w]
+            if resize_mode == "direct_resize":
+                frames_resized = resize_tensor(frames_tchw, target_h, target_w)  # [T,3,target_h,target_w]
+            elif resize_mode == "center_crop":
+                frames_resized = _resize_and_center_crop(frames_tchw, target_h, target_w)  # [T,3,target_h,target_w]
+            else:
+                raise ValueError(f"Unsupported resize_mode={resize_mode!r}; expected 'center_crop' or 'direct_resize'.")
             frames_normalized = frames_resized / 127.5 - 1.0  # [T,3,target_h,target_w]
         return frames_normalized.permute(1, 0, 2, 3)  # [3,T,target_h,target_w]
 
