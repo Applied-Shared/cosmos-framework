@@ -2,15 +2,21 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 
 import math
+from typing import Literal
 
 import numpy as np
 import torch
 import torchvision.transforms.functional as torchvision_F
 from PIL import Image
 
+MultiviewResizeMode = Literal["center_crop", "direct_resize"]
+MultiviewOutputSize = Literal["model", "aspect", "original"]
 
-def resize_and_center_crop_tensor(frames: torch.Tensor, target_h: int, target_w: int) -> torch.Tensor:
-    """Aspect-ratio-preserving resize followed by center crop."""
+_OUTPUT_RESIZE_CHUNK_FRAMES = 8
+
+
+def _validate_resize(frames: torch.Tensor, target_h: int, target_w: int) -> tuple[int, int]:
+    """Validate trailing ``[..., H, W]`` dimensions and target size, returning ``(orig_h, orig_w)``."""
     if frames.dim() < 2:
         raise ValueError(f"Expected image-like tensor with trailing H,W dimensions, got shape {tuple(frames.shape)}.")
     if target_h <= 0 or target_w <= 0:
@@ -18,10 +24,134 @@ def resize_and_center_crop_tensor(frames: torch.Tensor, target_h: int, target_w:
     orig_h, orig_w = int(frames.shape[-2]), int(frames.shape[-1])
     if orig_h <= 0 or orig_w <= 0:
         raise ValueError(f"Source size must be positive, got H={orig_h}, W={orig_w}.")
+    return orig_h, orig_w
+
+
+def resize_tensor(
+    frames: torch.Tensor,
+    target_h: int,
+    target_w: int,
+    *,
+    interpolation: torchvision_F.InterpolationMode = torchvision_F.InterpolationMode.BILINEAR,
+) -> torch.Tensor:
+    """Full-frame resize to ``(target_h, target_w)`` without cropping or padding."""
+    orig_h, orig_w = _validate_resize(frames, target_h, target_w)
+    if (orig_h, orig_w) == (target_h, target_w):
+        return frames
+    return torchvision_F.resize(frames, [target_h, target_w], interpolation=interpolation, antialias=True)
+
+
+def resize_video_frames(
+    frames: torch.Tensor,
+    target_h: int,
+    target_w: int,
+    *,
+    resize_mode: MultiviewResizeMode = "center_crop",
+    interpolation: torchvision_F.InterpolationMode = torchvision_F.InterpolationMode.BILINEAR,
+) -> torch.Tensor:
+    """Resize trailing ``[..., H, W]`` frames according to *resize_mode*."""
+    if resize_mode == "center_crop":
+        return resize_and_center_crop_tensor(frames, target_h=target_h, target_w=target_w, interpolation=interpolation)
+    if resize_mode == "direct_resize":
+        return resize_tensor(frames, target_h=target_h, target_w=target_w, interpolation=interpolation)
+    raise ValueError(f"Unsupported resize_mode={resize_mode!r}; expected 'center_crop' or 'direct_resize'.")
+
+
+def _even_dim(value: int) -> int:
+    # Floor odd dimensions to an even pixel count, clamping values < 2 up to 2 for x264.
+    return max(2, value - (value % 2))
+
+
+def resolve_multiview_output_hw(
+    source_hw: tuple[int, int],
+    model_hw: tuple[int, int],
+    *,
+    output_size: MultiviewOutputSize,
+) -> tuple[int, int]:
+    """Compute even ffmpeg-safe ``(height, width)`` for saving a direct-resized multiview camera.
+
+    - ``"model"``: keep the model canvas ``model_hw``.
+    - ``"aspect"``: keep ``model_hw[0]`` height and scale width to preserve ``source_hw`` aspect ratio
+      (for example, 5:4 -> 900x720 at 720p or 600x480 at 480p).
+    - ``"original"``: restore ``source_hw`` (adjusted to even dimensions >= 2 for x264 compatibility).
+    """
+    source_h, source_w = int(source_hw[0]), int(source_hw[1])
+    model_h, model_w = int(model_hw[0]), int(model_hw[1])
+    if min(source_h, source_w, model_h, model_w) <= 0:
+        raise ValueError(f"Dimensions must be positive: source_hw={source_hw}, model_hw={model_hw}.")
+    if output_size == "model":
+        return (model_h, model_w)
+    if output_size == "original":
+        return (_even_dim(source_h), _even_dim(source_w))
+    if output_size == "aspect":
+        target_h = _even_dim(model_h)
+        scaled_w = target_h * (source_w / source_h)
+        target_w = max(2, int(round(scaled_w / 2.0)) * 2)
+        return (target_h, target_w)
+    raise ValueError(f"Unsupported output_size={output_size!r}; expected 'model', 'aspect', or 'original'.")
+
+
+def resize_multiview_output_video(
+    video: torch.Tensor,
+    target_hw: tuple[int, int],
+    *,
+    chunk_size: int = _OUTPUT_RESIZE_CHUNK_FRAMES,
+) -> torch.Tensor:
+    """Resize a ``[C, T, H, W]`` per-view video tensor to ``target_hw`` in bounded frame chunks.
+
+    Floating-point inputs must be in ``[0, 1]`` (matching ``save_img_or_video``); they are resized in
+    float32 with bilinear antialiasing, clamped to ``[0, 1]``, and cast back to ``video.dtype``.
+    Integer inputs (uint8 in ``[0, 255]``) are resized directly without clamping.
+    """
+    if video.ndim != 4:
+        raise ValueError(f"Expected [C, T, H, W] video tensor, got shape {tuple(video.shape)}.")
+    if chunk_size <= 0:
+        raise ValueError(f"chunk_size must be positive, got {chunk_size}.")
+    target_h, target_w = int(target_hw[0]), int(target_hw[1])
+    if target_h <= 0 or target_w <= 0:
+        raise ValueError(f"Target size must be positive, got H={target_h}, W={target_w}.")
+    if (int(video.shape[2]), int(video.shape[3])) == (target_h, target_w):
+        return video
+    channels, num_frames = int(video.shape[0]), int(video.shape[1])
+    restored = video.new_empty((channels, num_frames, target_h, target_w))
+    is_float = video.is_floating_point()
+    for start in range(0, num_frames, chunk_size):
+        stop = min(start + chunk_size, num_frames)
+        chunk = video[:, start:stop].permute(1, 0, 2, 3)  # [Tc, C, H, W]
+        if is_float:
+            resized = torchvision_F.resize(
+                chunk.float(),
+                [target_h, target_w],
+                interpolation=torchvision_F.InterpolationMode.BILINEAR,
+                antialias=True,
+            ).clamp_(0.0, 1.0)
+            restored[:, start:stop] = resized.permute(1, 0, 2, 3).to(dtype=video.dtype)
+        else:
+            resized = torchvision_F.resize(
+                chunk,
+                [target_h, target_w],
+                interpolation=torchvision_F.InterpolationMode.BILINEAR,
+                antialias=True,
+            )
+            restored[:, start:stop] = resized.permute(1, 0, 2, 3)
+    return restored
+
+
+def resize_and_center_crop_tensor(
+    frames: torch.Tensor,
+    target_h: int,
+    target_w: int,
+    *,
+    interpolation: torchvision_F.InterpolationMode = torchvision_F.InterpolationMode.BILINEAR,
+) -> torch.Tensor:
+    """Aspect-ratio-preserving resize followed by center crop."""
+    orig_h, orig_w = _validate_resize(frames, target_h, target_w)
     scaling_ratio = max(target_w / orig_w, target_h / orig_h)
     resize_h = int(math.ceil(scaling_ratio * orig_h))
     resize_w = int(math.ceil(scaling_ratio * orig_w))
-    resized_frames = torchvision_F.resize(frames, [resize_h, resize_w], antialias=True)  # [...,resize_h,resize_w]
+    resized_frames = torchvision_F.resize(
+        frames, [resize_h, resize_w], interpolation=interpolation, antialias=True
+    )  # [...,resize_h,resize_w]
     return torchvision_F.center_crop(resized_frames, [target_h, target_w])  # [...,target_h,target_w]
 
 
