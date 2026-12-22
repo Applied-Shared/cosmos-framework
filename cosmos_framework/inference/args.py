@@ -42,6 +42,7 @@ from cosmos_framework.utils import log
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
 from cosmos_framework.utils.flags import SMOKE, TRAINING
 from cosmos_framework.utils.generator.multiview import is_causal_multiview_config, safe_multiview_camera_name
+from cosmos_framework.utils.generator.video_preprocess import MultiviewOutputSize, MultiviewResizeMode
 
 CameraActionNormalization = Literal["scale", "global_asinh"]
 CameraNumFrames = Annotated[int, pydantic.Field(ge=2)]
@@ -1079,6 +1080,20 @@ class _MultiviewBase:
         self = cast("MultiviewArgs | MultiviewOverrides", self)
         return any(view.control_path is not None for view in self.views)
 
+    def _validate_multiview_resize_settings(self) -> None:
+        self = cast("MultiviewArgs | MultiviewOverrides", self)
+        if self.output_size not in (None, "model"):
+            if self.resize_mode != "direct_resize":
+                raise ValueError(
+                    f"multiview.output_size={self.output_size!r} requires multiview.resize_mode='direct_resize'."
+                )
+            if not self.views or not all(
+                view.vision_path is not None or view.control_path is not None for view in self.views
+            ):
+                raise ValueError(
+                    f"multiview.output_size={self.output_size!r} requires vision_path or control_path on every view."
+                )
+
     @property
     def condition_vision_mode(self) -> ConditionVisionMode | None:
         self = cast("MultiviewArgs | MultiviewOverrides", self)
@@ -1112,6 +1127,15 @@ class MultiviewArgs(ArgsBase, _MultiviewBase):
     """If True, generate only from caption chunk zero instead of stitching all chunks."""
     first_caption_paragraph_only: bool = False
     """Trim each loaded caption before adding camera headers, matching short-window LiDAR training."""
+    resize_mode: MultiviewResizeMode = "center_crop"
+    """Spatial preprocessing for per-view media: ``center_crop`` (default) or full-frame ``direct_resize``."""
+    output_size: MultiviewOutputSize = "model"
+    """Saved per-view resolution: ``model`` (default), ``aspect`` (model height with source aspect), or ``original``."""
+
+    @pydantic.model_validator(mode="after")
+    def _validate_resize_settings(self) -> Self:
+        self._validate_multiview_resize_settings()
+        return self
 
 
 class MultiviewOverrides(OverridesBase, _MultiviewBase):
@@ -1134,6 +1158,16 @@ class MultiviewOverrides(OverridesBase, _MultiviewBase):
     Matches training recipes that set ``first_caption_paragraph_only`` (Transfer-Auto stage 3 and
     LiDAR transfer), so inference conditions on the same caption text the checkpoint was trained on.
     Only applies when ``load_caption_from_data=True``."""
+    resize_mode: MultiviewResizeMode | None = None
+    """Spatial preprocessing for per-view media: ``center_crop`` (default when unset) or
+    ``direct_resize`` (full-frame bilinear stretch without cropping). Left ``None`` when omitted so
+    ``defaults_file`` values survive merging in ``build_sample``."""
+    output_size: MultiviewOutputSize | None = None
+    """Saved per-view output resolution: ``model`` (default when unset), ``aspect`` (keep model
+    height and restore each view's native aspect ratio), or ``original`` (restore each view's
+    source dimensions, adjusted to even pixels >= 2). Non-``model`` modes require
+    ``resize_mode='direct_resize'``; left ``None`` when omitted so ``defaults_file`` values survive
+    merging in ``build_sample``."""
 
     @pydantic.model_validator(mode="after")
     def _validate_views(self) -> Self:
@@ -1148,6 +1182,8 @@ class MultiviewOverrides(OverridesBase, _MultiviewBase):
         has_control = [view.control_path is not None for view in self.views]
         if any(has_control) and not all(has_control):
             raise ValueError("All multiview.views entries must provide control_path, or none of them should.")
+        if self.output_size not in (None, "model") and self.resize_mode is not None:
+            self._validate_multiview_resize_settings()
         _ = self.condition_vision_mode
         return self
 
@@ -1191,6 +1227,11 @@ class MultiviewDataOverrides(OverridesBase):
         self = cast("SampleDataOverrides", self)
         if self.multiview is None:
             return
+        if self.multiview.resize_mode is None:
+            self.multiview.resize_mode = "center_crop"
+        if self.multiview.output_size is None:
+            self.multiview.output_size = "model"
+        self.multiview._validate_multiview_resize_settings()
         self._validate_multiview_options(sample_meta=sample_meta, model_config=model_config)
 
     def _validate_multiview_options(self, *, sample_meta: SampleMeta, model_config: "OmniMoTModelConfig") -> None:
