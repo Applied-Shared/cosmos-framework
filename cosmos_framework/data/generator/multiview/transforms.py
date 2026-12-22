@@ -43,7 +43,7 @@ from cosmos_framework.utils import log
 from cosmos_framework.utils.generator.data_utils import read_positive_int_metadata
 from cosmos_framework.utils.generator.multiview import slice_camera_major_frames
 from cosmos_framework.utils.generator.torchcodec_video import TorchCodecVideoReader
-from cosmos_framework.utils.generator.video_preprocess import resize_and_center_crop_tensor
+from cosmos_framework.utils.generator.video_preprocess import MultiviewResizeMode, resize_video_frames
 
 CameraKeyType: TypeAlias = str
 
@@ -281,6 +281,7 @@ class ExtractFramesAndCaptions(Augmentor):
         require_full_num_frames: bool = False,
         defer_camera_alignment: bool = False,
         minimum_num_frames: int | None = None,
+        resize_mode: MultiviewResizeMode = "center_crop",
     ) -> None:
         super().__init__([], {})
         self.camera_order = list(camera_order)
@@ -288,6 +289,9 @@ class ExtractFramesAndCaptions(Augmentor):
         self.first_caption_paragraph_only: bool = first_caption_paragraph_only
         self.require_full_num_frames: bool = require_full_num_frames
         self.minimum_num_frames: int | None = minimum_num_frames
+        if resize_mode not in ("center_crop", "direct_resize"):
+            raise ValueError(f"Unsupported resize_mode={resize_mode!r}; expected 'center_crop' or 'direct_resize'.")
+        self.resize_mode: MultiviewResizeMode = resize_mode
         if num_frames < 1:
             raise ValueError("num_frames must be positive")
         if minimum_num_frames is not None and not 1 <= minimum_num_frames <= num_frames:
@@ -633,6 +637,8 @@ class ExtractFramesAndCaptions(Augmentor):
             extract_frames = partial(extract_frames, minimum_num_frames=self.minimum_num_frames)
         if self.defer_camera_alignment:
             extract_frames = partial(extract_frames, align_to_tokenizer=False)
+        if self.resize_mode != "center_crop":
+            extract_frames = partial(extract_frames, resize_mode=self.resize_mode)
         chunk_index: int | None = None
         extracted_frame_ids: list[int] | None = None
         video_fps: float | None = None
@@ -1043,6 +1049,7 @@ class ExtractFramesAndCaptions(Augmentor):
         *,
         align_to_tokenizer: bool = True,
         minimum_num_frames: int | None = None,
+        resize_mode: MultiviewResizeMode = "center_crop",
     ) -> tuple[torch.Tensor, float, tuple[int, int]]:  # frames: [T,C,H,W]
         """Decode *frame_indices* from raw video bytes and resize.
 
@@ -1069,7 +1076,9 @@ class ExtractFramesAndCaptions(Augmentor):
         fps = video_reader.metadata.average_fps
         original_h, original_w = frames.shape[-2:]
         target_h, target_w = resolution_hw
-        frames = resize_and_center_crop_tensor(frames, target_h=target_h, target_w=target_w)  # [T,C,target_h,target_w]
+        frames = resize_video_frames(
+            frames, target_h=target_h, target_w=target_w, resize_mode=resize_mode
+        )  # [T,C,target_h,target_w]
         return (
             frames,
             fps,

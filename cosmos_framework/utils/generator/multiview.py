@@ -11,6 +11,7 @@ import torch
 
 from cosmos_framework.model.generator.mot.replica_partition import ReplicaPartitioner, WorkUnit, run_units_locally
 from cosmos_framework.utils.generator.host_threads import host_threads_per_local_rank, torch_host_threads
+from cosmos_framework.utils.generator.video_preprocess import MultiviewResizeMode
 
 
 def is_causal_multiview_config(config: Any) -> bool:
@@ -293,12 +294,14 @@ def load_multiview_media_pixels(
     target_w: int,
     max_frames: int,
     keep: str = "first",
+    resize_mode: MultiviewResizeMode = "center_crop",
     video_loader: Callable[..., torch.Tensor],
     image_loader: Callable[..., torch.Tensor],
     video_extensions: frozenset[str],
     image_extensions: frozenset[str],
 ) -> torch.Tensor:  # returns [3,T,H,W]
     suffix = path.suffix.lower()
+    resize_kwargs: dict[str, Any] = {"resize_mode": resize_mode} if resize_mode != "center_crop" else {}
     if suffix in video_extensions:
         frames_normalized = video_loader(
             path,
@@ -306,13 +309,14 @@ def load_multiview_media_pixels(
             target_w=target_w,
             max_frames=max_frames,
             keep=cast(Literal["first", "last"], keep),
+            **resize_kwargs,
         )  # [3,T,H,W]
         with torch_host_threads(host_threads_per_local_rank()):
             frames_uint8 = ((frames_normalized + 1.0) * 127.5).round().clamp(0, 255).to(torch.uint8)  # [3,T,H,W]
         return frames_uint8
     if suffix not in image_extensions:
         raise ValueError(f"Unsupported multiview media extension: {path.suffix!r} ({path}).")
-    image_uint8 = image_loader(path, target_h=target_h, target_w=target_w)  # [3,H,W]
+    image_uint8 = image_loader(path, target_h=target_h, target_w=target_w, **resize_kwargs)  # [3,H,W]
     return image_uint8.unsqueeze(1)  # [3,1,H,W]
 
 

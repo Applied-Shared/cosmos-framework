@@ -562,3 +562,100 @@ def test_a_missing_control_path_raises_before_the_replica_load_starts(
 
     assert partitioner.labels == []
     assert recorded_video_loads == []
+
+
+def test_multiview_resize_mode_and_output_size_validation(tmp_path: Path) -> None:
+    from cosmos_framework.inference.args import MultiviewCameraOverrides, MultiviewOverrides
+
+    rear_path = tmp_path / "rear.mp4"
+    rear_path.touch()
+    views = [MultiviewCameraOverrides(camera_key="camera_rear_tele_30fov", control_path=str(rear_path))]
+    default_mv = MultiviewOverrides(views=views)
+    assert default_mv.resize_mode == "center_crop"
+    assert default_mv.output_size == "model"
+
+    for output_size in ("aspect", "original"):
+        with pytest.raises(ValueError, match="requires multiview.resize_mode='direct_resize'"):
+            MultiviewOverrides(views=views, resize_mode="center_crop", output_size=output_size)  # type: ignore[arg-type]
+        valid = MultiviewOverrides(views=views, resize_mode="direct_resize", output_size=output_size)  # type: ignore[arg-type]
+        assert valid.resize_mode == "direct_resize"
+        assert valid.output_size == output_size
+
+    no_media_views = [MultiviewCameraOverrides(camera_key="camera_rear_tele_30fov")]
+    with pytest.raises(ValueError, match="requires vision_path or control_path"):
+        MultiviewOverrides(views=no_media_views, resize_mode="direct_resize", output_size="aspect")
+
+
+def test_multiview_loader_forwards_direct_resize_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded: list[str] = []
+
+    def fake_video_loader(
+        path: Path, *, target_h: int, target_w: int, max_frames: int, keep: str, resize_mode: str = "center_crop"
+    ) -> torch.Tensor:
+        recorded.append(resize_mode)
+        return torch.zeros((3, max_frames, target_h, target_w), dtype=torch.float32)
+
+    monkeypatch.setattr(multiview, "load_conditioning_video", fake_video_loader)
+    sample = _loader_sample_args()
+    sample.multiview.resize_mode = "direct_resize"
+
+    frames = _load("control", sample)
+    assert len(frames) == _NUM_VIEWS
+    assert recorded == ["direct_resize"] * _NUM_VIEWS
+
+
+@pytest.mark.parametrize(
+    ("output_size", "expected_front_hw", "expected_rear_hw"),
+    [
+        ("model", (48, 84), (48, 84)),
+        ("aspect", (48, 86), (48, 60)),
+        ("original", (36, 64), (40, 50)),
+    ],
+)
+def test_save_multiview_view_videos_restores_per_camera_output_size(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    output_size: str,
+    expected_front_hw: tuple[int, int],
+    expected_rear_hw: tuple[int, int],
+) -> None:
+    from PIL import Image
+
+    from cosmos_framework.inference import inference
+    from cosmos_framework.inference.args import MultiviewArgs, MultiviewCameraArgs
+
+    front_img = tmp_path / "front.png"
+    rear_img = tmp_path / "rear.png"
+    Image.new("RGB", (64, 36)).save(front_img)  # 16:9
+    Image.new("RGB", (50, 40)).save(rear_img)  # 5:4
+
+    saved_shapes: dict[str, tuple[int, int]] = {}
+
+    def fake_save(video: torch.Tensor, path_without_ext: str, **_kwargs: object) -> None:
+        saved_shapes[Path(path_without_ext).name] = (int(video.shape[2]), int(video.shape[3]))
+        Path(f"{path_without_ext}.mp4").write_bytes(b"video")
+
+    monkeypatch.setattr(inference, "save_img_or_video", fake_save)
+
+    mv = MultiviewArgs(
+        views=[
+            MultiviewCameraArgs(camera_key="camera_front_wide_120fov", control_path=front_img),
+            MultiviewCameraArgs(camera_key="camera_rear_tele_30fov", control_path=rear_img),
+        ],
+        resize_mode="direct_resize",
+        output_size=output_size,  # type: ignore[arg-type]
+    )
+    sample = SimpleNamespace(
+        multiview=mv,
+        output_dir=tmp_path / "out",
+        video_save_quality=8,
+        vision_extension=".mp4",
+    )
+    sample.output_dir.mkdir()
+
+    pipe = object.__new__(inference.OmniInference)
+    views = [torch.rand(3, 4, 48, 84), torch.rand(3, 4, 48, 84)]
+    pipe._save_multiview_view_videos(sample, views, prefix="vision", fps=10)
+
+    assert saved_shapes["vision_view00_camera_front_wide_120fov"] == expected_front_hw
+    assert saved_shapes["vision_view01_camera_rear_tele_30fov"] == expected_rear_hw

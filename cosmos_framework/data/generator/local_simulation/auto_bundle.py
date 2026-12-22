@@ -25,12 +25,17 @@ from cosmos_framework.data.generator.multiview.rig_catalog import (
     MADS_MODERATE_PLUS_RIGS_MAX_6_VIEWS,
 )
 from cosmos_framework.model.generator.tokenizers.lidar.range_projection import V1P2_TRANSFER_RANGE_PROJECTION
+from cosmos_framework.utils.generator.video_preprocess import MultiviewResizeMode
 
 
-def default_transforms(cameras: list[str], height: int) -> dict[str, Any]:
+def default_transforms(
+    cameras: list[str], height: int, *, resize_mode: MultiviewResizeMode = "center_crop"
+) -> dict[str, Any]:
     """Portable final-stage member schema; each stage overrides its own policy."""
     if height not in (480, 720):
         raise ValueError("Reference Auto streams are 480p or 720p")
+    if resize_mode not in ("center_crop", "direct_resize"):
+        raise ValueError(f"Unsupported resize_mode={resize_mode!r}; expected 'center_crop' or 'direct_resize'.")
     if not cameras or len(set(cameras)) != len(cameras) or set(cameras) - set(CAMERA_VIEW_MAPPING):
         raise ValueError("Supply unique, calibrated physical camera keys")
     if height == 480:
@@ -47,7 +52,7 @@ def default_transforms(cameras: list[str], height: int) -> dict[str, Any]:
     if not eligible:
         eligible = [(cameras, 1.0)]
     total = sum(weight for _, weight in eligible)
-    return dict(
+    transforms = dict(
         dataset_name="local_auto",
         resolution_hw=[height, 832 if height == 480 else 1280],
         camera_keys=cameras,
@@ -96,15 +101,26 @@ def default_transforms(cameras: list[str], height: int) -> dict[str, Any]:
         rgb_view_completion_probability=0.0,
         lidar_fps=10.0,
     )
+    if resize_mode != "center_crop":
+        transforms["resize_mode"] = resize_mode
+    return transforms
 
 
-def build_bundle(index: Path, tokenizer: Path, output: Path, cameras: list[str], *, hardlink: bool = False) -> None:
+def build_bundle(
+    index: Path,
+    tokenizer: Path,
+    output: Path,
+    cameras: list[str],
+    *,
+    hardlink: bool = False,
+    resize_mode: MultiviewResizeMode = "center_crop",
+) -> None:
     """Create a new bundle; never overwrite an output or modify the input files."""
     index = index.resolve()
     records = [json.loads(line) for line in index.read_text().splitlines() if line.strip()]
     if not records:
         raise ValueError("The input JSONL must contain samples")
-    policies = {str(height): default_transforms(cameras, height) for height in (480, 720)}
+    policies = {str(height): default_transforms(cameras, height, resize_mode=resize_mode) for height in (480, 720)}
     identities = set()
     required = {f"{prefix}_{key}" for key in cameras for prefix in ("video", "wsm", "caption")}
     required.add("caption_camera_front_wide_120fov")
@@ -174,8 +190,21 @@ def main() -> None:
     parser.add_argument(
         "--hardlink", action="store_true", help="Same filesystem only; linked inputs must remain immutable"
     )
+    parser.add_argument(
+        "--resize-mode",
+        choices=("center_crop", "direct_resize"),
+        default="center_crop",
+        help="Spatial resize rule for multiview RGB/WSM frames during training (default: center_crop).",
+    )
     args = parser.parse_args()
-    build_bundle(args.index, args.tokenizer, args.output, args.camera_keys, hardlink=args.hardlink)
+    build_bundle(
+        args.index,
+        args.tokenizer,
+        args.output,
+        args.camera_keys,
+        hardlink=args.hardlink,
+        resize_mode=args.resize_mode,
+    )
     print(args.output.resolve())
 
 

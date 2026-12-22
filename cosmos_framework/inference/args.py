@@ -42,6 +42,7 @@ from cosmos_framework.utils import log
 from cosmos_framework.utils.checkpoint_db import CheckpointDirHf
 from cosmos_framework.utils.flags import SMOKE, TRAINING
 from cosmos_framework.utils.generator.multiview import is_causal_multiview_config, safe_multiview_camera_name
+from cosmos_framework.utils.generator.video_preprocess import MultiviewOutputSize, MultiviewResizeMode
 
 CameraActionNormalization = Literal["scale", "global_asinh"]
 CameraNumFrames = Annotated[int, pydantic.Field(ge=2)]
@@ -1112,6 +1113,23 @@ class MultiviewArgs(ArgsBase, _MultiviewBase):
     """If True, generate only from caption chunk zero instead of stitching all chunks."""
     first_caption_paragraph_only: bool = False
     """Trim each loaded caption before adding camera headers, matching short-window LiDAR training."""
+    resize_mode: MultiviewResizeMode = "center_crop"
+    """Spatial preprocessing for per-view media: ``center_crop`` (default) or full-frame ``direct_resize``."""
+    output_size: MultiviewOutputSize = "model"
+    """Saved per-view resolution: ``model`` (default), ``aspect`` (model height with source aspect), or ``original``."""
+
+    @pydantic.model_validator(mode="after")
+    def _validate_resize_settings(self) -> Self:
+        if self.output_size != "model":
+            if self.resize_mode != "direct_resize":
+                raise ValueError(
+                    f"multiview.output_size={self.output_size!r} requires multiview.resize_mode='direct_resize'."
+                )
+            if not (self.has_condition_vision or self.has_control):
+                raise ValueError(
+                    f"multiview.output_size={self.output_size!r} requires vision_path or control_path on every view."
+                )
+        return self
 
 
 class MultiviewOverrides(OverridesBase, _MultiviewBase):
@@ -1134,6 +1152,14 @@ class MultiviewOverrides(OverridesBase, _MultiviewBase):
     Matches training recipes that set ``first_caption_paragraph_only`` (Transfer-Auto stage 3 and
     LiDAR transfer), so inference conditions on the same caption text the checkpoint was trained on.
     Only applies when ``load_caption_from_data=True``."""
+    resize_mode: MultiviewResizeMode = "center_crop"
+    """Spatial preprocessing for per-view media: ``center_crop`` (default, preserves legacy checkpoints)
+    or ``direct_resize`` (full-frame bilinear stretch without cropping, matching checkpoints trained
+    with ``resize_mode='direct_resize'``)."""
+    output_size: MultiviewOutputSize = "model"
+    """Saved per-view output resolution: ``model`` (default model canvas), ``aspect`` (keep model
+    height and restore each view's native aspect ratio), or ``original`` (restore each view's
+    source dimensions, floored to even pixels). Non-``model`` modes require ``resize_mode='direct_resize'``."""
 
     @pydantic.model_validator(mode="after")
     def _validate_views(self) -> Self:
@@ -1148,6 +1174,15 @@ class MultiviewOverrides(OverridesBase, _MultiviewBase):
         has_control = [view.control_path is not None for view in self.views]
         if any(has_control) and not all(has_control):
             raise ValueError("All multiview.views entries must provide control_path, or none of them should.")
+        if self.output_size != "model":
+            if self.resize_mode != "direct_resize":
+                raise ValueError(
+                    f"multiview.output_size={self.output_size!r} requires multiview.resize_mode='direct_resize'."
+                )
+            if not (self.has_condition_vision or self.has_control):
+                raise ValueError(
+                    f"multiview.output_size={self.output_size!r} requires vision_path or control_path on every view."
+                )
         _ = self.condition_vision_mode
         return self
 
