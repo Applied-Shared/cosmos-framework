@@ -125,3 +125,77 @@ def test_sim_auto_profiles_keep_their_policy_in_the_shared_pipeline(stage: int, 
     assert formatter.normalized_conditioning_config == pytest.approx({0: 0.7, 1: 0.2, 2: 0.1})
     assert formatter.lidar_dropout_rate == 0.1
     assert tokenizer.tokenize_separately and tokenizer.cfg_dropout_rate == 0.2
+
+
+def test_local_pipeline_and_auto_bundle_forward_direct_resize_mode() -> None:
+    from cosmos_framework.data.generator.local_simulation.auto_bundle import default_transforms
+    from cosmos_framework.data.generator.local_simulation.core import decode_config
+    from cosmos_framework.data.generator.local_simulation.dataset import _model_constructors
+
+    cameras = ["camera_front_wide_120fov", "camera_rear_tele_30fov"]
+    default_cfg = default_transforms(cameras, 720)
+    assert "resize_mode" not in default_cfg
+
+    direct_cfg = default_transforms(cameras, 720, resize_mode="direct_resize")
+    assert direct_cfg["resize_mode"] == "direct_resize"
+    decoded_cfg = decode_config(direct_cfg, constructors=_model_constructors("auto"))
+    resolved_cfg = {
+        key: instantiate(value) if isinstance(value, dict) and "_target_" in value else value
+        for key, value in decoded_cfg.items()
+    }
+    resolved_cfg["tokenizer_config"] = {"_target_": _TokenizerStub}
+
+    augmentations = make_auto_augmentations(resolved_cfg)
+    extractor = next(item for item in augmentations if isinstance(item, ExtractFramesAndCaptions))
+    assert extractor.resize_mode == "direct_resize"
+
+
+def test_extract_frames_direct_resize_preserves_top_and_bottom_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from cosmos_framework.data.generator.multiview import transforms as mv_transforms
+
+    # 5:4 video (40x50) with bright top and bottom stripes; 16:9 center-crop drops them.
+    frames = torch.zeros((2, 3, 40, 50), dtype=torch.uint8)
+    frames[:, 0, :4, :] = 255
+    frames[:, 2, -4:, :] = 255
+
+    class _FakeReader:
+        def __init__(self, _video: bytes) -> None:
+            self.metadata = SimpleNamespace(num_frames=2, average_fps=10.0)
+
+        def get_frames_tchw_uint8(self, indices: list[int]) -> torch.Tensor:
+            return frames[indices]
+
+    monkeypatch.setattr(mv_transforms, "TorchCodecVideoReader", _FakeReader)
+
+    cropped, _, orig_hw_crop = ExtractFramesAndCaptions._extract_frames(
+        b"fake", [0, 1], (24, 42), align_to_tokenizer=False, resize_mode="center_crop"
+    )
+    direct, _, orig_hw_direct = ExtractFramesAndCaptions._extract_frames(
+        b"fake", [0, 1], (24, 42), align_to_tokenizer=False, resize_mode="direct_resize"
+    )
+    assert orig_hw_crop == (40, 50)
+    assert orig_hw_direct == (40, 50)
+    assert int(cropped[:, 0, 0, :].max()) == 0
+    assert int(cropped[:, 2, -1, :].max()) == 0
+    assert int(direct[:, 0, 0, :].min()) > 200
+    assert int(direct[:, 2, -1, :].min()) > 200
+
+
+def test_extract_frames_direct_resize_rejects_camera_geometry_sidecar() -> None:
+    from cosmos_framework.data.generator.multiview.camera_geometry import SOURCE_GEOMETRY_KEY
+
+    extractor = ExtractFramesAndCaptions(
+        camera_order=["camera_front_wide_120fov"],
+        num_frames=9,
+        resolution_hw=(480, 832),
+        fps_downsample_factor=1,
+        caption_probability={"caption_structured": 1.0},
+        camera_view_mapping={"camera_front_wide_120fov": 0},
+        camera_caption_key_mapping={"camera_front_wide_120fov": "caption_camera_front_wide_120fov"},
+        camera_video_key_mapping={"camera_front_wide_120fov": "video_camera_front_wide_120fov"},
+        resize_mode="direct_resize",
+    )
+    with pytest.raises(ValueError, match="not supported with camera geometry"):
+        extractor({SOURCE_GEOMETRY_KEY: {}})
