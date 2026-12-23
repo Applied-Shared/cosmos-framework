@@ -358,6 +358,46 @@ def test_rates_must_match_across_segments(tmp_path: Path) -> None:
     _expect_check("same_rates_in_dataset", "seg-b", tmp_path, FakeClient(objects))
 
 
+def test_mixed_frame_counts_keep_each_caption_on_its_clip(tmp_path: Path) -> None:
+    objects = _bucket()
+    short_manifest_keys = [f"control_bundles/seg-b-{bundle_type}/manifest.json" for bundle_type in ("wsm", "inputs")]
+    for manifest_key in short_manifest_keys:
+        manifest = json.loads(objects[manifest_key])
+        manifest["frame_count"] = 77
+        objects[manifest_key] = json.dumps(manifest).encode()
+    client = FakeClient(objects)
+    auto_bundle = FakeAutoBundle()
+
+    result = _build(tmp_path, client, auto_bundle)
+
+    assert result.contract["frames_per_clip"] is None
+    assert result.contract["frames_by_segment"] == {"seg-a": 297, "seg-b": 77}
+    inputs = tmp_path / "dataset" / "inputs"
+    for segment_id, frames in result.contract["frames_by_segment"].items():
+        captions = list((inputs / "segments" / segment_id / "captions").glob("*.json"))
+        assert len(captions) == len(CAMERAS)
+        for caption in captions:
+            chunks = json.loads(caption.read_bytes())["caption_structured"]
+            assert list(chunks) == [f"chunk_0_{frames}"]
+            assert chunks[f"chunk_0_{frames}"]["end_frame"] == frames
+    assert _build(tmp_path, client, auto_bundle).reused
+
+    for manifest_key in short_manifest_keys:
+        manifest = json.loads(objects[manifest_key])
+        manifest["frame_count"] = 73
+        objects[manifest_key] = json.dumps(manifest).encode()
+    assert not _build(tmp_path, client, auto_bundle).reused
+
+
+@pytest.mark.parametrize("frame_count", [None, 0, True, 77.5])
+def test_manifest_frame_count_must_be_a_positive_integer(tmp_path: Path, frame_count: object) -> None:
+    objects = _bucket()
+    manifest = _inputs_manifest("seg-b-inputs")
+    manifest["frame_count"] = frame_count
+    objects["control_bundles/seg-b-inputs/manifest.json"] = json.dumps(manifest).encode()
+    _expect_check("frame_count", "seg-b", tmp_path, FakeClient(objects))
+
+
 def test_bundle_manifest_lidar_fps_must_match_contract(tmp_path: Path) -> None:
     _expect_check("manifest_lidar_fps", "", tmp_path, FakeClient(_bucket()), auto_bundle=FakeAutoBundle(lidar_fps=30.0))
     # Nothing is uploaded and no contract is written, so a retry rebuilds.
