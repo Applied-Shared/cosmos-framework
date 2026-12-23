@@ -32,18 +32,18 @@ training. It:
 A missing file or a failed check raises `BundleCheckError` (`check <name> failed
 for segment <id>: <reason>`) and stops the run. No segment is skipped.
 
-| Check | Rule |
-|---|---|
-| `files_present` | every file of every segment in the mapping file downloads |
-| `captions_present` | each caption JSON has a non-empty `caption` |
-| `caption_camera_matches` | each caption's `camera` equals its SDS camera folder |
-| `mp4_rate` | each RGB and WSM mp4 stores the contract's camera fps |
-| `stratum` | the 7 RGB heights are equal and 480 or 720 (auto_bundle's resolution groups) |
-| `same_rates_in_dataset` | all training-inputs manifests have the same positive integer camera and LiDAR rates |
-| `frame_count` | each training-inputs manifest has a positive integer frame count |
-| `manifest_lidar_fps` | `lidar_fps` in the bundle `manifest.json` equals the contract's LiDAR fps |
-| `manifest_resize_mode` | `resize_mode` in the bundle `manifest.json` equals the contract's resize mode (`center_crop` when omitted) |
-| `recipe_lidar_fps` | the training recipe's `lidar_fps` equals the contract's (`check_recipe_lidar_fps`, called by the entrypoint) |
+| Check                    | Rule                                                                                                         |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------ |
+| `files_present`          | every file of every segment in the mapping file downloads                                                    |
+| `captions_present`       | each caption JSON has a non-empty `caption`                                                                  |
+| `caption_camera_matches` | each caption's `camera` equals its SDS camera folder                                                         |
+| `mp4_rate`               | each RGB and WSM mp4 stores the contract's camera fps                                                        |
+| `stratum`                | the 7 RGB heights are equal and 480 or 720 (auto_bundle's resolution groups)                                 |
+| `same_rates_in_dataset`  | all training-inputs manifests have the same positive integer camera and LiDAR rates                          |
+| `frame_count`            | each training-inputs manifest has a positive integer frame count                                             |
+| `manifest_lidar_fps`     | `lidar_fps` in the bundle `manifest.json` equals the contract's LiDAR fps                                    |
+| `manifest_resize_mode`   | `resize_mode` in the bundle `manifest.json` equals the contract's resize mode (`center_crop` when omitted)   |
+| `recipe_lidar_fps`       | the training recipe's `lidar_fps` equals the contract's (`check_recipe_lidar_fps`, called by the entrypoint) |
 
 Retry: if `<work_dir>/bundle/contract.json` equals the contract this run would
 write, the bundle is reused (nothing is downloaded or rebuilt; the checks run
