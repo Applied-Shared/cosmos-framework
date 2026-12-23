@@ -74,18 +74,20 @@ framework version that has it.
    deletes older local ones, and writes `succeed.txt`. On failure it uploads
    `_debug/console.log` and writes `failed.txt`.
 
-| Config key                                                      | Training setting                                                                                                                               |
-| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `num_gpus`                                                      | `torchrun --nproc-per-node` (default 8)                                                                                                        |
-| `context_parallel_size`                                         | `model_parallel.context_parallel_size` and `model.config.parallelism.context_parallel_shard_degree` (default `num_gpus`)                       |
-| `fsdp_shard_size`                                               | `model.config.parallelism.data_parallel_shard_degree` (default `num_gpus`)                                                                     |
-| `max_iter`, `save_iter`                                         | `trainer.max_iter`, `checkpoint.save_iter`                                                                                                     |
-| `grad_accum_iter`, `warmup_steps`, `learning_rate`, `clip_norm` | `trainer.grad_accum_iter`, `scheduler.warm_up_steps=[N]`, `optimizer.lr`, `trainer.callbacks.grad_clip.clip_norm`; the recipe value when unset |
-| `resume_from_oci`                                               | download the newest `checkpoints/iter_*` of this `output_prefix`; the trainer resumes its full state                                           |
-| `dcp_async_save`                                                | `checkpoint.dcp_async_mode_enabled` (default false)                                                                                            |
-| `extra_overrides`                                               | optional list of raw Hydra override strings appended to `train_experiment`                                                                     |
-| `resize_mode`                                                   | spatial resize rule passed to `auto_bundle --resize-mode` (`center_crop` default, or `direct_resize` to keep full camera FOV without cropping) |
-| `sample_every_n`                                                | not used; the recipe has no validation sampling                                                                                                |
+| Config key                                                      | Training setting                                                                                                                                   |
+| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `num_gpus`                                                      | total GPUs across all nodes (default 8); when `num_gpus > gpus_per_node`, launches multi-node `torchrun` via a `STRICT_SPREAD` Ray placement group |
+| `gpus_per_node`                                                 | GPUs per node (default 8); sets `torchrun --nproc-per-node` for multi-node runs                                                                    |
+| `master_port`                                                   | rendezvous port on node 0 (default 12341)                                                                                                          |
+| `context_parallel_size`                                         | `model_parallel.context_parallel_size` and `model.config.parallelism.context_parallel_shard_degree` (default `nproc_per_node`)                     |
+| `fsdp_shard_size`                                               | `model.config.parallelism.data_parallel_shard_degree` (default `nproc_per_node`, giving HSDP across nodes unless explicitly set to `num_gpus`)     |
+| `max_iter`, `save_iter`                                         | `trainer.max_iter`, `checkpoint.save_iter`                                                                                                         |
+| `grad_accum_iter`, `warmup_steps`, `learning_rate`, `clip_norm` | `trainer.grad_accum_iter`, `scheduler.warm_up_steps=[N]`, `optimizer.lr`, `trainer.callbacks.grad_clip.clip_norm`; the recipe value when unset     |
+| `resume_from_oci`                                               | download the newest `checkpoints/iter_*` of this `output_prefix`; the trainer resumes its full state                                               |
+| `dcp_async_save`                                                | `checkpoint.dcp_async_mode_enabled` (default false)                                                                                                |
+| `extra_overrides`                                               | optional list of raw Hydra override strings appended to `train_experiment`                                                                         |
+| `resize_mode`                                                   | spatial resize rule passed to `auto_bundle --resize-mode` (`center_crop` default, or `direct_resize` to keep full camera FOV without cropping)     |
+| `sample_every_n`                                                | not used; the recipe has no validation sampling                                                                                                    |
 
 The bundle's resolution groups decide the data streams. Phase 4 mixes
 `joint_480` (0.6) and `joint_720` (0.4); a bundle with only one group keeps

@@ -645,6 +645,7 @@ def build_training_bundle(
     auto_bundle: Callable[[Path, Path, Path, list[str], str], None] = run_auto_bundle,
     video_info: Callable[[Path], VideoInfo] = read_video_info,
     max_workers: int = 16,
+    upload_metadata: bool = True,
 ) -> BuildResult:
     """Build (or reuse) the training bundle and upload its metadata.
 
@@ -702,5 +703,6 @@ def build_training_bundle(
     check_bundle_manifest(bundle_dir, contract, expected_strata=strata)
     if not reused:
         write_contract(bundle_dir, contract)
-    upload_bundle_metadata(client, request, inputs_dir, bundle_dir)
+    if upload_metadata:
+        upload_bundle_metadata(client, request, inputs_dir, bundle_dir)
     return BuildResult(bundle_dir=bundle_dir, contract=contract, reused=reused)
