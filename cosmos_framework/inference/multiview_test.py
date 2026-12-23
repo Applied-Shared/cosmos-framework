@@ -562,3 +562,121 @@ def test_a_missing_control_path_raises_before_the_replica_load_starts(
 
     assert partitioner.labels == []
     assert recorded_video_loads == []
+
+
+def test_multiview_resize_mode_and_output_size_validation(tmp_path: Path) -> None:
+    import json
+
+    from cosmos_framework.inference.args import (
+        MultiviewArgs,
+        MultiviewCameraArgs,
+        MultiviewCameraOverrides,
+        MultiviewOverrides,
+        OmniSampleOverrides,
+        _load_modality_defaults,
+    )
+
+    rear_path = tmp_path / "rear.mp4"
+    rear_path.touch()
+    views = [MultiviewCameraOverrides(camera_key="camera_rear_tele_30fov", control_path=str(rear_path))]
+    default_mv = MultiviewOverrides(views=views)
+    assert default_mv.resize_mode is None
+    assert default_mv.output_size is None
+    assert "resize_mode" not in default_mv.model_dump(exclude_none=True)
+    assert "output_size" not in default_mv.model_dump(exclude_none=True)
+
+    for output_size in ("aspect", "original"):
+        with pytest.raises(ValueError, match="requires multiview.resize_mode='direct_resize'"):
+            MultiviewOverrides(views=views, resize_mode="center_crop", output_size=output_size)  # type: ignore[arg-type]
+        # Omitting resize_mode on MultiviewOverrides stays valid until build_sample merges defaults_file.
+        deferred = MultiviewOverrides(views=views, output_size=output_size)  # type: ignore[arg-type]
+        assert deferred.resize_mode is None
+        assert deferred.output_size == output_size
+        valid = MultiviewOverrides(views=views, resize_mode="direct_resize", output_size=output_size)  # type: ignore[arg-type]
+        assert valid.resize_mode == "direct_resize"
+        assert valid.output_size == output_size
+
+    no_media_views = [MultiviewCameraOverrides(camera_key="camera_rear_tele_30fov")]
+    with pytest.raises(ValueError, match="requires vision_path or control_path"):
+        MultiviewOverrides(views=no_media_views, resize_mode="direct_resize", output_size="aspect")
+
+    incomplete_resolved_views = [
+        MultiviewCameraArgs(camera_key="camera_rear_tele_30fov", control_path=rear_path),
+        MultiviewCameraArgs(camera_key="camera_front_wide_120fov"),
+    ]
+    with pytest.raises(ValueError, match="requires vision_path or control_path on every view"):
+        MultiviewArgs(views=incomplete_resolved_views, resize_mode="direct_resize", output_size="aspect")
+
+    with pytest.raises(ValueError, match="requires vision_path or control_path on every view"):
+        MultiviewArgs(views=[], resize_mode="direct_resize", output_size="original")
+
+    model_config = SimpleNamespace(
+        _auto_camera_fps=30,
+        action_gen=False,
+        sound_gen=False,
+        resolution="480",
+        tokenizer=SimpleNamespace(temporal_compression_factor=4),
+        vlm_config=SimpleNamespace(model_name="Qwen/Qwen3-VL-8B-Instruct"),
+        video_temporal_causal=False,
+        teacher_forcing_kv_implementation=None,
+        diffusion_expert_config=SimpleNamespace(base_fps=30),
+        fixed_step_sampler_config=None,
+        lidar_tokenizer=None,
+    )
+    base_request: dict[str, object] = {
+        "name": "scene",
+        "output_dir": str(tmp_path),
+        "prompt": "An overcast road.",
+        "num_frames": 33,
+        "seed": 0,
+        "wsm": {},
+    }
+    raw_views = [{"camera_key": "camera_rear_tele_30fov", "control_path": str(rear_path)}]
+
+    # 1. Both fields omitted: defaults_file values survive _deep_merge.
+    base_defaults = _load_modality_defaults("multiview")
+    defaults_both = tmp_path / "defaults_both.json"
+    defaults_both.write_text(
+        json.dumps(base_defaults | {"multiview": {"resize_mode": "direct_resize", "output_size": "original"}})
+    )
+    inherited = OmniSampleOverrides(
+        **base_request,  # type: ignore[arg-type]
+        defaults_file=str(defaults_both),
+        multiview={"views": raw_views},  # type: ignore[arg-type]
+    ).build_sample(model_config=model_config)
+    assert inherited.multiview is not None
+    assert inherited.multiview.resize_mode == "direct_resize"
+    assert inherited.multiview.output_size == "original"
+
+    # 2. output_size supplied on its own: merges with resize_mode from defaults_file before validation.
+    defaults_mode_only = tmp_path / "defaults_mode_only.json"
+    defaults_mode_only.write_text(json.dumps(base_defaults | {"multiview": {"resize_mode": "direct_resize"}}))
+    merged_output = OmniSampleOverrides(
+        **base_request,  # type: ignore[arg-type]
+        defaults_file=str(defaults_mode_only),
+        multiview={"views": raw_views, "output_size": "original"},  # type: ignore[arg-type]
+    ).build_sample(model_config=model_config)
+    assert merged_output.multiview is not None
+    assert merged_output.multiview.resize_mode == "direct_resize"
+    assert merged_output.multiview.output_size == "original"
+
+    # Without direct_resize in defaults_file, output_size alone still fails post-merge validation.
+    with pytest.raises(ValueError, match="requires multiview.resize_mode='direct_resize'"):
+        OmniSampleOverrides(
+            **base_request,  # type: ignore[arg-type]
+            multiview={"views": raw_views, "output_size": "original"},  # type: ignore[arg-type]
+        ).build_sample(model_config=model_config)
+
+    # 3. Explicit center_crop/model overrides defaults_file.
+    overridden = OmniSampleOverrides(
+        **base_request,  # type: ignore[arg-type]
+        defaults_file=str(defaults_both),
+        multiview={  # type: ignore[arg-type]
+            "views": raw_views,
+            "resize_mode": "center_crop",
+            "output_size": "model",
+        },
+    ).build_sample(model_config=model_config)
+    assert overridden.multiview is not None
+    assert overridden.multiview.resize_mode == "center_crop"
+    assert overridden.multiview.output_size == "model"
