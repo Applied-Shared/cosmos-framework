@@ -62,13 +62,13 @@ Training loads a DCP checkpoint, not the Hugging Face snapshot inference uses.
 `checkpoints/cosmos3-transfer-auto-dcp/<revision>/` (the workload config's
 `checkpoint_key`):
 
-| Path | Used as | Source |
-|---|---|---|
-| `dcp/model/` | `checkpoint.load_path` | `convert_model_to_dcp` over the HF snapshot; regular weights only (`net.*`), no EMA |
-| `lidar_vae/diffusion_pytorch_model.safetensors` | `COSMOS_TRANSFER_AUTO_LIDAR_VAE` | the same HF snapshot |
-| `text_tokenizer/` | `auto_bundle --tokenizer` | the same HF snapshot |
-| `wan2.2_vae/Wan2.2_VAE.pth` | `COSMOS_TRANSFER_AUTO_VIDEO_VAE` | `Wan-AI/Wan2.2-TI2V-5B` |
-| `assets.json` | completion marker, uploaded last | where each part came from |
+| Path                                            | Used as                          | Source                                                                              |
+| ----------------------------------------------- | -------------------------------- | ----------------------------------------------------------------------------------- |
+| `dcp/model/`                                    | `checkpoint.load_path`           | `convert_model_to_dcp` over the HF snapshot; regular weights only (`net.*`), no EMA |
+| `lidar_vae/diffusion_pytorch_model.safetensors` | `COSMOS_TRANSFER_AUTO_LIDAR_VAE` | the same HF snapshot                                                                |
+| `text_tokenizer/`                               | `auto_bundle --tokenizer`        | the same HF snapshot                                                                |
+| `wan2.2_vae/Wan2.2_VAE.pth`                     | `COSMOS_TRANSFER_AUTO_VIDEO_VAE` | `Wan-AI/Wan2.2-TI2V-5B`                                                             |
+| `assets.json`                                   | completion marker, uploaded last | where each part came from                                                           |
 
 Run it once per revision on a machine with about 40 GB of free RAM (CPU only):
 
