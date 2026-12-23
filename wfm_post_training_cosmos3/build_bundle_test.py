@@ -22,6 +22,7 @@ from wfm_post_training_cosmos3.build_bundle import (
     finetuning_mapping_key,
     group_segments,
     load_finetuning_mapping,
+    run_auto_bundle,
 )
 from wfm_post_training_cosmos3.camera_names import CAMERA_KEYS, CAMERAS
 from wfm_post_training_cosmos3.oci_helpers import OCI_BOTO_CONFIG, make_plain_client
@@ -58,15 +59,24 @@ class FakeAutoBundle:
     """Does what auto_bundle does to the file system, with hard links."""
 
     def __init__(
-        self, lidar_fps: float = 10.0, transforms: dict | None = None, include_transforms: bool = True
+        self,
+        lidar_fps: float = 10.0,
+        transforms: dict | None = None,
+        include_transforms: bool = True,
+        resize_mode_override: str | None = None,
     ) -> None:
         self.calls = 0
+        self.resize_modes: list[str] = []
         self.lidar_fps = lidar_fps
         self.transforms = transforms
         self.include_transforms = include_transforms
+        self.resize_mode_override = resize_mode_override
 
-    def __call__(self, index: Path, tokenizer: Path, output: Path, cameras: list[str]) -> None:
+    def __call__(
+        self, index: Path, tokenizer: Path, output: Path, cameras: list[str], resize_mode: str = "center_crop"
+    ) -> None:
         self.calls += 1
+        self.resize_modes.append(resize_mode)
         assert cameras == list(CAMERA_KEYS)
         records = [json.loads(line) for line in index.read_text().splitlines() if line.strip()]
         output.mkdir(parents=True, exist_ok=False)
@@ -83,11 +93,14 @@ class FakeAutoBundle:
         (output / "samples.json").write_text(json.dumps(samples))
         manifest: dict = {"complete": True, "sample_count": len(records)}
         if self.include_transforms:
-            manifest["transforms"] = (
-                self.transforms
-                if self.transforms is not None
-                else {height: {"lidar_fps": self.lidar_fps} for height in ("480", "720")}
-            )
+            if self.transforms is not None:
+                manifest["transforms"] = self.transforms
+            else:
+                effective_resize = self.resize_mode_override if self.resize_mode_override is not None else resize_mode
+                per_stratum: dict = {"lidar_fps": self.lidar_fps}
+                if effective_resize != "center_crop":
+                    per_stratum["resize_mode"] = effective_resize
+                manifest["transforms"] = {height: dict(per_stratum) for height in ("480", "720")}
         (output / "manifest.json").write_text(json.dumps(manifest))
 
 
@@ -139,7 +152,7 @@ def _bucket(caption_text: str = "A car drives \u2014 slowly.") -> dict[str, byte
     return objects
 
 
-def _request(tmp_path: Path) -> BuildRequest:
+def _request(tmp_path: Path, *, resize_mode: str = "center_crop") -> BuildRequest:
     tokenizer = tmp_path / "tokenizer"
     tokenizer.mkdir(exist_ok=True)
     return BuildRequest(
@@ -152,6 +165,7 @@ def _request(tmp_path: Path) -> BuildRequest:
         output_prefix=f"finetuning_jobs/{RUN_ID}",
         tokenizer_dir=tokenizer,
         work_dir=tmp_path / "dataset",
+        resize_mode=resize_mode,
     )
 
 
@@ -164,9 +178,15 @@ def _video_info(fps: float = 10.0, height: int = 720, only: str | None = None):
     return read
 
 
-def _build(tmp_path: Path, client: FakeClient, auto_bundle: FakeAutoBundle | None = None, video_info=None):
+def _build(
+    tmp_path: Path,
+    client: FakeClient,
+    auto_bundle: FakeAutoBundle | None = None,
+    video_info=None,
+    resize_mode: str = "center_crop",
+):
     return build_training_bundle(
-        _request(tmp_path),
+        _request(tmp_path, resize_mode=resize_mode),
         client_factory=lambda: client,
         auto_bundle=auto_bundle or FakeAutoBundle(),
         video_info=video_info or _video_info(),
@@ -230,6 +250,7 @@ def test_build_writes_index_captions_contract_and_uploads(tmp_path: Path) -> Non
         "source": "sds",
         "camera_keys": list(CAMERA_KEYS),
         "sample_count": 2,
+        "resize_mode": "center_crop",
     }
     assert sorted(client.uploads) == [
         f"finetuning_jobs/{RUN_ID}/bundle/{name}"
@@ -488,3 +509,51 @@ def test_bundle_manifest_allows_single_stratum_matching_samples(tmp_path: Path) 
     result = _build(tmp_path, client, auto_bundle=FakeAutoBundle(transforms={"720": {"lidar_fps": 10.0}}))
     assert not result.reused
     assert _build(tmp_path, client, auto_bundle=FakeAutoBundle(transforms={"720": {"lidar_fps": 10.0}})).reused
+
+
+def test_direct_resize_mode_propagates_and_invalidates_cached_center_crop_bundle(tmp_path: Path) -> None:
+    client = FakeClient(_bucket())
+    first = _build(tmp_path, client, resize_mode="center_crop")
+    assert first.contract["resize_mode"] == "center_crop"
+
+    auto_bundle = FakeAutoBundle()
+    rebuilt = _build(tmp_path, client, auto_bundle=auto_bundle, resize_mode="direct_resize")
+    assert not rebuilt.reused
+    assert auto_bundle.resize_modes == ["direct_resize"]
+    assert rebuilt.contract["resize_mode"] == "direct_resize"
+    manifest = json.loads((rebuilt.bundle_dir / "manifest.json").read_text())
+    assert manifest["transforms"]["720"]["resize_mode"] == "direct_resize"
+
+    reused = _build(tmp_path, client, auto_bundle=FakeAutoBundle(), resize_mode="direct_resize")
+    assert reused.reused
+
+
+def test_bundle_manifest_resize_mode_must_match_contract(tmp_path: Path) -> None:
+    _expect_check(
+        "manifest_resize_mode",
+        "",
+        tmp_path,
+        FakeClient(_bucket()),
+        auto_bundle=FakeAutoBundle(resize_mode_override="center_crop"),
+        resize_mode="direct_resize",
+    )
+    assert not (tmp_path / "dataset" / "bundle" / "contract.json").exists()
+
+
+def test_invalid_resize_mode_raises(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="Unsupported resize_mode"):
+        _build(tmp_path, FakeClient(_bucket()), resize_mode="letterbox")
+
+
+def test_run_auto_bundle_passes_resize_mode_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: list[list[str]] = []
+
+    def fake_run(cmd: list[str], *, check: bool) -> None:
+        assert check is True
+        captured.append(cmd)
+
+    monkeypatch.setattr("wfm_post_training_cosmos3.build_bundle.subprocess.run", fake_run)
+    run_auto_bundle(tmp_path / "index.jsonl", tmp_path / "tok", tmp_path / "bundle", ["cam_a"], "direct_resize")
+    assert len(captured) == 1
+    assert "--hardlink" in captured[0]
+    assert captured[0][-2:] == ["--resize-mode", "direct_resize"]

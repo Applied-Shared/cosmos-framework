@@ -22,7 +22,8 @@ training. It:
    at the run's `caption_version`, into `<work_dir>/inputs/`.
 4. Wraps each caption as `caption_structured` with one chunk
    `chunk_0_<frames_per_clip>`, and writes `index.jsonl`.
-5. Runs NVIDIA's `auto_bundle` with `--hardlink` into `<work_dir>/bundle/`.
+5. Runs NVIDIA's `auto_bundle` with `--hardlink` and `--resize-mode <mode>`
+   into `<work_dir>/bundle/`.
 6. Writes `contract.json` into the bundle and uploads `index.jsonl`,
    `contract.json`, `manifest.json` and `samples.json` to
    `<output_prefix>/bundle/`.
@@ -39,6 +40,7 @@ for segment <id>: <reason>`) and stops the run. No segment is skipped.
 | `stratum` | the 7 RGB heights are equal and 480 or 720 (auto_bundle's resolution groups) |
 | `same_rates_in_dataset` | all training-inputs manifests have the same fps, LiDAR fps and frame count |
 | `manifest_lidar_fps` | `lidar_fps` in the bundle `manifest.json` equals the contract's LiDAR fps |
+| `manifest_resize_mode` | `resize_mode` in the bundle `manifest.json` equals the contract's resize mode (`center_crop` when omitted) |
 | `recipe_lidar_fps` | the training recipe's `lidar_fps` equals the contract's (`check_recipe_lidar_fps`, called by the entrypoint) |
 
 Retry: if `<work_dir>/bundle/contract.json` equals the contract this run would

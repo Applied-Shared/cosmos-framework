@@ -58,6 +58,8 @@ SOURCE = "sds"
 AUTO_BUNDLE_MODULE = "cosmos_framework.data.generator.local_simulation.auto_bundle"
 # auto_bundle accepts these resolution groups only.
 STRATA = ("480", "720")
+RESIZE_MODES = ("center_crop", "direct_resize")
+DEFAULT_RESIZE_MODE = "center_crop"
 # Relative tolerance for the frame rate stored in an mp4.
 MP4_RATE_TOLERANCE = 0.01
 
@@ -133,6 +135,15 @@ class BuildRequest:
     tokenizer_dir: Path
     # Holds inputs/ and bundle/. Both must be on one filesystem (hard links).
     work_dir: Path
+    # Spatial resize rule passed to auto_bundle (--resize-mode).
+    resize_mode: str = DEFAULT_RESIZE_MODE
+
+
+def validate_resize_mode(resize_mode: Any) -> str:
+    """Validate a multiview spatial resize mode name."""
+    if not isinstance(resize_mode, str) or resize_mode not in RESIZE_MODES:
+        raise ValueError(f"Unsupported resize_mode={resize_mode!r}; expected one of {list(RESIZE_MODES)}")
+    return resize_mode
 
 
 @dataclass(frozen=True)
@@ -172,8 +183,15 @@ def read_video_info(path: Path) -> VideoInfo:
         return VideoInfo(fps=float(stream.average_rate), height=int(stream.height))
 
 
-def run_auto_bundle(index: Path, tokenizer_dir: Path, output_dir: Path, camera_keys: list[str]) -> None:
+def run_auto_bundle(
+    index: Path,
+    tokenizer_dir: Path,
+    output_dir: Path,
+    camera_keys: list[str],
+    resize_mode: str = DEFAULT_RESIZE_MODE,
+) -> None:
     """Run NVIDIA's auto_bundle with --hardlink."""
+    resize_mode = validate_resize_mode(resize_mode)
     cmd = [
         sys.executable,
         "-m",
@@ -187,6 +205,8 @@ def run_auto_bundle(index: Path, tokenizer_dir: Path, output_dir: Path, camera_k
         "--camera-keys",
         *camera_keys,
         "--hardlink",
+        "--resize-mode",
+        resize_mode,
     ]
     logger.info("Running %s", " ".join(cmd))
     subprocess.run(cmd, check=True)
@@ -239,6 +259,7 @@ def build_contract(request: BuildRequest, segments: list[SegmentBundles]) -> dic
     Finalize already checked that every segment has the same rates; a
     difference here means the mapping file was changed after finalize.
     """
+    resize_mode = validate_resize_mode(request.resize_mode)
     rates = None
     for segment in segments:
         manifest = segment.training_inputs_manifest
@@ -271,6 +292,7 @@ def build_contract(request: BuildRequest, segments: list[SegmentBundles]) -> dic
         "source": SOURCE,
         "camera_keys": list(CAMERA_KEYS),
         "sample_count": len(segments),
+        "resize_mode": resize_mode,
     }
 
 
@@ -485,6 +507,15 @@ def check_bundle_manifest(bundle_dir: Path, contract: dict[str, Any], expected_s
                 f"bundle manifest transforms[{stratum}].lidar_fps is {lidar_fps}; contract lidar_fps is "
                 f"{contract['lidar_fps']}",
             )
+        expected_resize_mode = contract.get("resize_mode", DEFAULT_RESIZE_MODE)
+        actual_resize_mode = transforms.get("resize_mode", DEFAULT_RESIZE_MODE)
+        if actual_resize_mode != expected_resize_mode:
+            raise BundleCheckError(
+                "manifest_resize_mode",
+                "",
+                f"bundle manifest transforms[{stratum}].resize_mode is {actual_resize_mode!r}; "
+                f"contract resize_mode is {expected_resize_mode!r}",
+            )
 
 
 def check_recipe_lidar_fps(recipe_lidar_fps: float, contract: dict[str, Any]) -> None:
@@ -601,7 +632,7 @@ def build_training_bundle(
     request: BuildRequest,
     *,
     client_factory: Callable[[], Any] = make_plain_client,
-    auto_bundle: Callable[[Path, Path, Path, list[str]], None] = run_auto_bundle,
+    auto_bundle: Callable[[Path, Path, Path, list[str], str], None] = run_auto_bundle,
     video_info: Callable[[Path], VideoInfo] = read_video_info,
     max_workers: int = 16,
 ) -> BuildResult:
@@ -629,12 +660,13 @@ def build_training_bundle(
     segments = [classify_bundles(segment_id, bundle_ids, manifests) for segment_id, bundle_ids in grouped]
     contract = build_contract(request, segments)
     logger.info(
-        "Bundle for run %s: %d segments, camera %d fps, LiDAR %d Hz, %d frames per clip",
+        "Bundle for run %s: %d segments, camera %d fps, LiDAR %d Hz, %d frames per clip, resize_mode=%s",
         request.training_run_id,
         len(segments),
         contract["camera_fps"],
         contract["lidar_fps"],
         contract["frames_per_clip"],
+        contract["resize_mode"],
     )
 
     # contract.json is written last, so a bundle that has it is complete.
@@ -653,7 +685,9 @@ def build_training_bundle(
         logger.info("Downloading %d files into %s", len(jobs), inputs_dir)
         _download_all(clients, request.input_bucket, jobs, max_workers)
         strata = prepare_inputs(inputs_dir, segments, contract, video_info, write=True)
-        auto_bundle(inputs_dir / INDEX_FILE, request.tokenizer_dir, bundle_dir, list(CAMERA_KEYS))
+        auto_bundle(
+            inputs_dir / INDEX_FILE, request.tokenizer_dir, bundle_dir, list(CAMERA_KEYS), contract["resize_mode"]
+        )
 
     check_bundle_manifest(bundle_dir, contract, expected_strata=strata)
     if not reused:
