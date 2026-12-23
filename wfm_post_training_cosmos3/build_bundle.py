@@ -261,15 +261,16 @@ def build_contract(request: BuildRequest, segments: list[SegmentBundles]) -> dic
     """
     resize_mode = validate_resize_mode(request.resize_mode)
     rates = None
+    frames_by_segment: dict[str, int] = {}
     for segment in segments:
         manifest = segment.training_inputs_manifest
         lidar = manifest.get("lidar") or {}
-        segment_rates = (manifest.get("fps"), lidar.get("fps"), manifest.get("frame_count"))
-        if not all(isinstance(value, int) and value > 0 for value in segment_rates):
+        segment_rates = (manifest.get("fps"), lidar.get("fps"))
+        if not all(isinstance(value, int) and not isinstance(value, bool) and value > 0 for value in segment_rates):
             raise BundleCheckError(
                 "same_rates_in_dataset",
                 segment.segment_id,
-                f"training-inputs manifest has fps, lidar.fps, frame_count = {segment_rates}",
+                f"training-inputs manifest has fps, lidar.fps = {segment_rates}",
             )
         if rates is None:
             rates = segment_rates
@@ -277,23 +278,31 @@ def build_contract(request: BuildRequest, segments: list[SegmentBundles]) -> dic
             raise BundleCheckError(
                 "same_rates_in_dataset",
                 segment.segment_id,
-                f"fps, lidar.fps, frame_count = {segment_rates}; first segment has {rates}",
+                f"fps, lidar.fps = {segment_rates}; first segment has {rates}",
             )
+        frames = manifest.get("frame_count")
+        if not isinstance(frames, int) or isinstance(frames, bool) or frames <= 0:
+            raise BundleCheckError("frame_count", segment.segment_id, f"expected a positive integer, got {frames!r}")
+        frames_by_segment[segment.segment_id] = frames
     assert rates is not None
-    camera_fps, lidar_fps, frames_per_clip = rates
-    return {
+    camera_fps, lidar_fps = rates
+    frame_counts = set(frames_by_segment.values())
+    contract = {
         "finetuning_run_id": request.training_run_id,
         "flyte_job_id": request.flyte_job_id,
         "conditioning_batch_id": request.conditioning_batch_id,
         "caption_version": request.caption_version,
         "camera_fps": camera_fps,
         "lidar_fps": lidar_fps,
-        "frames_per_clip": frames_per_clip,
+        "frames_per_clip": next(iter(frame_counts)) if len(frame_counts) == 1 else None,
         "source": SOURCE,
         "camera_keys": list(CAMERA_KEYS),
         "sample_count": len(segments),
         "resize_mode": resize_mode,
     }
+    if len(frame_counts) > 1:
+        contract["frames_by_segment"] = frames_by_segment
+    return contract
 
 
 # --- Local layout (paths relative to inputs/, as written in index.jsonl) ---
@@ -449,9 +458,10 @@ def prepare_inputs(
     rows = []
     for segment in segments:
         seg = segment.segment_id
+        frames = segment.training_inputs_manifest["frame_count"]
         for camera_key, sds_camera in CAMERAS:
             outputs[inputs_dir / caption_path(seg, camera_key)] = wrap_caption(
-                inputs_dir / raw_caption_path(seg, sds_camera), seg, sds_camera, contract["frames_per_clip"]
+                inputs_dir / raw_caption_path(seg, sds_camera), seg, sds_camera, frames
             )
         stratum = check_videos(inputs_dir, seg, contract["camera_fps"], video_info)
         rows.append(index_row(seg, stratum))
@@ -660,12 +670,12 @@ def build_training_bundle(
     segments = [classify_bundles(segment_id, bundle_ids, manifests) for segment_id, bundle_ids in grouped]
     contract = build_contract(request, segments)
     logger.info(
-        "Bundle for run %s: %d segments, camera %d fps, LiDAR %d Hz, %d frames per clip, resize_mode=%s",
+        "Bundle for run %s: %d segments, camera %d fps, LiDAR %d Hz, frame counts=%s, resize_mode=%s",
         request.training_run_id,
         len(segments),
         contract["camera_fps"],
         contract["lidar_fps"],
-        contract["frames_per_clip"],
+        sorted({segment.training_inputs_manifest["frame_count"] for segment in segments}),
         contract["resize_mode"],
     )
 

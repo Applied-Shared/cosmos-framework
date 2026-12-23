@@ -15,18 +15,19 @@ training. It:
    `finetuning_datasets/<flyte_job_id>/<conditioning_batch_id>.txt` (two lines
    per segment: the `SDS_COSMOS3` WSM bundle and the
    `SDS_COSMOS3_TRAINING_INPUTS` bundle) and both bundles' `manifest.json`.
-2. Takes the camera fps, LiDAR fps and frames per clip from the training-inputs
-   manifests. Nothing in this package assumes a rate.
+2. Takes the shared camera fps and LiDAR fps and each clip's frame count from
+   the training-inputs manifests. Clips can have different frame counts.
 3. Downloads, per segment, the 7 RGB mp4 (`rgb/sds/<segment_id>/<SDS camera>.mp4`,
    used as stored), the 7 WSM mp4, the 2 LiDAR range-map tars and the 7 captions
    at the run's `caption_version`, into `<work_dir>/inputs/`.
 4. Wraps each caption as `caption_structured` with one chunk
-   `chunk_0_<frames_per_clip>`, and writes `index.jsonl`.
+   `chunk_0_<frame_count>` for that clip, and writes `index.jsonl`.
 5. Runs NVIDIA's `auto_bundle` with `--hardlink` and `--resize-mode <mode>`
    into `<work_dir>/bundle/`.
 6. Writes `contract.json` into the bundle and uploads `index.jsonl`,
    `contract.json`, `manifest.json` and `samples.json` to
-   `<output_prefix>/bundle/`.
+   `<output_prefix>/bundle/`. Uniform bundles record `frames_per_clip` as an
+   integer; mixed bundles set it to `null` and record `frames_by_segment`.
 
 A missing file or a failed check raises `BundleCheckError` (`check <name> failed
 for segment <id>: <reason>`) and stops the run. No segment is skipped.
@@ -38,7 +39,8 @@ for segment <id>: <reason>`) and stops the run. No segment is skipped.
 | `caption_camera_matches` | each caption's `camera` equals its SDS camera folder |
 | `mp4_rate` | each RGB and WSM mp4 stores the contract's camera fps |
 | `stratum` | the 7 RGB heights are equal and 480 or 720 (auto_bundle's resolution groups) |
-| `same_rates_in_dataset` | all training-inputs manifests have the same fps, LiDAR fps and frame count |
+| `same_rates_in_dataset` | all training-inputs manifests have the same positive integer camera and LiDAR rates |
+| `frame_count` | each training-inputs manifest has a positive integer frame count |
 | `manifest_lidar_fps` | `lidar_fps` in the bundle `manifest.json` equals the contract's LiDAR fps |
 | `manifest_resize_mode` | `resize_mode` in the bundle `manifest.json` equals the contract's resize mode (`center_crop` when omitted) |
 | `recipe_lidar_fps` | the training recipe's `lidar_fps` equals the contract's (`check_recipe_lidar_fps`, called by the entrypoint) |
