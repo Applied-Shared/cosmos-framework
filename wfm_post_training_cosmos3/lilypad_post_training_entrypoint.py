@@ -755,6 +755,7 @@ def run_multinode(config: dict[str, Any], nnodes: int, nproc_per_node: int) -> N
     output_bucket = config["output_bucket"]
     output_prefix = config["output_prefix"].rstrip("/")
     master_port = int(config.get("master_port", DEFAULT_MASTER_PORT))
+    worker_cpus = 1
 
     logger.info(
         "Reserving STRICT_SPREAD placement group for run %s: %d nodes x %d GPUs",
@@ -762,7 +763,7 @@ def run_multinode(config: dict[str, Any], nnodes: int, nproc_per_node: int) -> N
         nnodes,
         nproc_per_node,
     )
-    pg = placement_group([{"GPU": nproc_per_node} for _ in range(nnodes)], strategy="STRICT_SPREAD")
+    pg = placement_group([{"CPU": worker_cpus, "GPU": nproc_per_node} for _ in range(nnodes)], strategy="STRICT_SPREAD")
     ray.get(pg.ready())
 
     CoordinatorActor = ray.remote(CheckpointCoordinator)
@@ -771,6 +772,7 @@ def run_multinode(config: dict[str, Any], nnodes: int, nproc_per_node: int) -> N
     coordinator = CoordinatorActor.remote(nnodes)
     workers = [
         WorkerActor.options(
+            num_cpus=worker_cpus,
             num_gpus=nproc_per_node,
             scheduling_strategy=PlacementGroupSchedulingStrategy(
                 placement_group=pg,
