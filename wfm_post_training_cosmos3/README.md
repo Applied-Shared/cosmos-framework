@@ -84,6 +84,7 @@ framework version that has it.
 | `resume_from_oci` | download the newest `checkpoints/iter_*` of this `output_prefix`; the trainer resumes its full state |
 | `dcp_async_save` | `checkpoint.dcp_async_mode_enabled` (default false) |
 | `extra_overrides` | optional list of raw Hydra override strings appended to `train_experiment` |
+| `resize_mode` | spatial resize rule passed to `auto_bundle --resize-mode` (`center_crop` default, or `direct_resize` to keep full camera FOV without cropping) |
 | `sample_every_n` | not used; the recipe has no validation sampling |
 
 The bundle's resolution groups decide the data streams. Phase 4 mixes
@@ -123,4 +124,25 @@ and 36 GB of RAM; the folder is 32 GB (DCP 29 GB in bfloat16).
 
 ```bash
 python -m pytest wfm_post_training_cosmos3
+```
+
+## Building the post-training image
+
+Build from the repository root with CUDA 12.8 (`cu128-train`, supports both
+A100 and B200) and `INSTALL_APEX=0` (apex is optional):
+
+```bash
+COMMIT=$(git rev-parse HEAD)
+TREE=$(git rev-parse HEAD^{tree})
+TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+docker build \
+  --build-arg CUDA_VERSION=12.8.1 \
+  --build-arg BASE_IMAGE=nvidia/cuda:12.8.1-cudnn-devel-ubuntu24.04 \
+  --build-arg INSTALL_APEX=0 \
+  --build-arg SOURCE_COMMIT="$COMMIT" \
+  --build-arg SOURCE_TREE="$TREE" \
+  --build-arg SOURCE_DIRTY=0 \
+  --build-arg BUILD_TIMESTAMP="$TS" \
+  -t us-phoenix-1.ocir.io/idskhu5vqvtl/lilypad/sds:cosmos3_transfer_auto_post_training_v0.0.3 \
+  .
 ```

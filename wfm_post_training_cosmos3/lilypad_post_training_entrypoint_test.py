@@ -81,7 +81,9 @@ def test_build_train_cmd_leaves_unset_hyperparameters_to_the_recipe(tmp_path):
     opts = ep.build_train_cmd(config, ModelAssets(tmp_path), {"480", "720"}, "disabled")
     assert "model_parallel.context_parallel_size=2" in opts
     assert "model.config.parallelism.data_parallel_shard_degree=2" in opts
-    assert not any(o.startswith(("optimizer.lr", "scheduler.", "trainer.grad_accum_iter", "trainer.callbacks")) for o in opts)
+    assert not any(
+        o.startswith(("optimizer.lr", "scheduler.", "trainer.grad_accum_iter", "trainer.callbacks")) for o in opts
+    )
     assert not any("dataloader_train" in o for o in opts)
 
 
@@ -140,7 +142,13 @@ class _FakeClient:
             def paginate(self, Bucket: str, Prefix: str, Delimiter: str | None = None):
                 keys = [k for k in sorted(objects) if k.startswith(Prefix)]
                 if Delimiter:
-                    subs = sorted({Prefix + k[len(Prefix) :].split(Delimiter)[0] + Delimiter for k in keys if Delimiter in k[len(Prefix) :]})
+                    subs = sorted(
+                        {
+                            Prefix + k[len(Prefix) :].split(Delimiter)[0] + Delimiter
+                            for k in keys
+                            if Delimiter in k[len(Prefix) :]
+                        }
+                    )
                     yield {"CommonPrefixes": [{"Prefix": s} for s in subs]}
                 else:
                     yield {"Contents": [{"Key": k} for k in keys]}
@@ -185,3 +193,58 @@ def test_download_oci_resume_picks_newest(tmp_path, monkeypatch):
 def test_download_oci_resume_without_checkpoints(tmp_path, monkeypatch):
     monkeypatch.setattr(ep, "WORKER_CACHE_DIR", tmp_path)
     assert ep.download_oci_resume(_FakeClient(), CONFIG) is None
+
+
+def test_resolve_resize_mode():
+    assert ep.resolve_resize_mode({}) == "center_crop"
+    assert ep.resolve_resize_mode({"resize_mode": None}) == "center_crop"
+    assert ep.resolve_resize_mode({"resize_mode": "center_crop"}) == "center_crop"
+    assert ep.resolve_resize_mode({"resize_mode": "direct_resize"}) == "direct_resize"
+    for bad in ("letterbox", "", 123):
+        with pytest.raises(ValueError, match="Unsupported resize_mode"):
+            ep.resolve_resize_mode({"resize_mode": bad})
+
+
+def test_run_on_worker_forwards_resize_mode_to_bundle_request(tmp_path, monkeypatch):
+    captured_requests = []
+    assets = ModelAssets(tmp_path / "assets")
+
+    monkeypatch.setattr(ep, "WORKER_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(ep, "make_plain_client", lambda: _FakeClient())
+    monkeypatch.setattr(ep, "download_assets", lambda *_args, **_kwargs: assets)
+
+    def fake_build(request):
+        captured_requests.append(request)
+        raise RuntimeError("stop-after-bundle-request")
+
+    monkeypatch.setattr(ep, "build_training_bundle", fake_build)
+    config = {
+        **CONFIG,
+        "flyte_job_id": "f1",
+        "conditioning_batch_id": "b1",
+        "caption_version": "v1",
+        "input_bucket": "b",
+        "checkpoint_bucket": "b",
+        "checkpoint_key": "checkpoints/base",
+        "resize_mode": "direct_resize",
+    }
+    with pytest.raises(RuntimeError, match="stop-after-bundle-request"):
+        ep.run_on_worker(config)
+    assert len(captured_requests) == 1
+    assert captured_requests[0].resize_mode == "direct_resize"
+
+
+def test_run_on_worker_rejects_invalid_resize_mode_before_downloading_assets(tmp_path, monkeypatch):
+    called = False
+
+    def fail_download(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("download_assets should not be called")
+
+    monkeypatch.setattr(ep, "WORKER_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(ep, "make_plain_client", lambda: _FakeClient())
+    monkeypatch.setattr(ep, "download_assets", fail_download)
+    with pytest.raises(ValueError, match="Unsupported resize_mode"):
+        ep.run_on_worker({**CONFIG, "resize_mode": "invalid"})
+    assert not called

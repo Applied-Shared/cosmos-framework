@@ -35,7 +35,13 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from wfm_post_training_cosmos3.build_bundle import BuildRequest, build_training_bundle, check_recipe_lidar_fps
+from wfm_post_training_cosmos3.build_bundle import (
+    DEFAULT_RESIZE_MODE,
+    BuildRequest,
+    build_training_bundle,
+    check_recipe_lidar_fps,
+    validate_resize_mode,
+)
 from wfm_post_training_cosmos3.model_assets import ModelAssets, download_assets
 from wfm_post_training_cosmos3.oci_helpers import WORKER_CACHE_DIR, make_plain_client, upload_directory, upload_file
 
@@ -112,6 +118,12 @@ def recipe_lidar_fps() -> float:
     from cosmos_framework.configs.simulation.common.transfer_auto_recipes import make_transfer_auto_experiment
 
     return float(make_transfer_auto_experiment(PHASE)["model"]["config"]["lidar_fps"])
+
+
+def resolve_resize_mode(config: dict[str, Any]) -> str:
+    """Return the validated multiview spatial resize mode from workload config."""
+    raw = config.get("resize_mode")
+    return validate_resize_mode(DEFAULT_RESIZE_MODE if raw is None else raw)
 
 
 def build_train_cmd(config: dict[str, Any], assets: ModelAssets, strata: set[str], wandb_mode: str) -> list[str]:
@@ -298,6 +310,7 @@ def run_on_worker(config: dict[str, Any]) -> None:
     run_id = config["training_run_id"]
     output_bucket = config["output_bucket"]
     output_prefix = config["output_prefix"].rstrip("/")
+    resize_mode = resolve_resize_mode(config)
     for key in UNUSED_KEYS:
         if key in config:
             logger.info("Config key %s is not used by the Transfer-Auto recipe", key)
@@ -323,6 +336,7 @@ def run_on_worker(config: dict[str, Any]) -> None:
             output_prefix=output_prefix,
             tokenizer_dir=assets.text_tokenizer,
             work_dir=work / "dataset",
+            resize_mode=resize_mode,
         )
     )
     check_recipe_lidar_fps(recipe_lidar_fps(), result.contract)
@@ -342,7 +356,9 @@ def run_on_worker(config: dict[str, Any]) -> None:
     logger.info("Running: %s", " ".join(cmd))
     try:
         with open(log_path, "w", encoding="utf-8") as log_file:
-            returncode = subprocess.run(cmd, stdout=log_file, stderr=subprocess.STDOUT, env=env, cwd=_repo_root()).returncode
+            returncode = subprocess.run(
+                cmd, stdout=log_file, stderr=subprocess.STDOUT, env=env, cwd=_repo_root()
+            ).returncode
     finally:
         uploader.stop()
 
@@ -381,7 +397,8 @@ def run(config: dict[str, Any]) -> None:
         num_gpus (8), context_parallel_size and fsdp_shard_size (default num_gpus),
         max_iter (10000), save_iter (500), grad_accum_iter, warmup_steps,
         learning_rate, clip_norm (recipe values when unset), extra_overrides
-        (list of Hydra override strings), resume_from_oci (false),
+        (list of Hydra override strings), resize_mode ("center_crop" or
+        "direct_resize", default "center_crop"), resume_from_oci (false),
         dcp_async_save (false).
     """
     import ray
