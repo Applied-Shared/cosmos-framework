@@ -88,6 +88,24 @@ def test_apply_recipe_overrides_preserves_existing_max_frames_from_spec_json() -
     assert spec["max_frames"] == 200
 
 
+def test_apply_recipe_overrides_merges_multiview_dict_preserving_views() -> None:
+    spec: dict = {
+        "multiview": {
+            "views": [{"camera_key": "camera_rear_tele_30fov", "control_path": "controls/rear.mp4"}],
+            "load_caption_from_data": True,
+        }
+    }
+
+    _apply_recipe_overrides(spec, {"multiview": {"resize_mode": "direct_resize", "output_size": "aspect"}})
+
+    assert spec["multiview"] == {
+        "views": [{"camera_key": "camera_rear_tele_30fov", "control_path": "controls/rear.mp4"}],
+        "load_caption_from_data": True,
+        "resize_mode": "direct_resize",
+        "output_size": "aspect",
+    }
+
+
 def test_resolve_hf_cache_config_explicit_hf_keys() -> None:
     from wfm_inference.lilypad_entrypoint import _resolve_hf_cache_config
 
