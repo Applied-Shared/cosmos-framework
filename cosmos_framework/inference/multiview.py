@@ -104,6 +104,7 @@ def _get_multiview_condition_pixel_frames(
         assert view.vision_path is not None
         vision_paths.append(Path(view.vision_path))
     keep = sample_args.condition_video_keep or "first"
+    resize_mode = getattr(sample_args.multiview, "resize_mode", "center_crop")
 
     def load_view(view_index: int) -> torch.Tensor:  # returns [3,T_cond,H,W]
         return load_multiview_media_pixels(
@@ -112,6 +113,7 @@ def _get_multiview_condition_pixel_frames(
             target_w=width,
             max_frames=max_frames,
             keep=keep,
+            resize_mode=resize_mode,
             video_loader=load_conditioning_video,
             image_loader=load_conditioning_image_pixels,
             video_extensions=VIDEO_EXTENSIONS,
@@ -152,6 +154,7 @@ def _get_multiview_control_pixel_frames(
         if view.control_path is None:
             raise ValueError("Multiview transfer inference requires control_path for every view.")
         control_paths.append(Path(view.control_path))
+    resize_mode = getattr(sample_args.multiview, "resize_mode", "center_crop")
 
     def load_view(view_index: int) -> torch.Tensor:  # returns [3,T_control,H,W]
         return load_multiview_media_pixels(
@@ -159,6 +162,7 @@ def _get_multiview_control_pixel_frames(
             target_h=height,
             target_w=width,
             max_frames=sample_args.num_frames,
+            resize_mode=resize_mode,
             video_loader=load_conditioning_video,
             image_loader=load_conditioning_image_pixels,
             video_extensions=VIDEO_EXTENSIONS,
@@ -581,6 +585,7 @@ def generate_multiview_caption_chunks(
                     target_h=height,
                     target_w=width,
                     max_frames=max_caption_frame,
+                    resize_mode=getattr(sample_args.multiview, "resize_mode", "center_crop"),
                     video_loader=load_conditioning_video,
                     image_loader=load_conditioning_image_pixels,
                     video_extensions=VIDEO_EXTENSIONS,

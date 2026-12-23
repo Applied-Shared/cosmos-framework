@@ -249,6 +249,58 @@ def test_conditioning_video_pixels_match_decoding_every_frame_then_slicing(
     assert torch.equal(actual, expected)
 
 
+def test_load_conditioning_video_and_image_direct_resize_preserves_5_4_fov(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PIL import Image
+
+    # 5:4 image (40x50) with red top stripe and blue bottom stripe.
+    rgb = np.zeros((40, 50, 3), dtype=np.uint8)
+    rgb[:4, :, 0] = 255
+    rgb[-4:, :, 2] = 255
+    img_path = tmp_path / "rear.png"
+    Image.fromarray(rgb, mode="RGB").save(img_path)
+
+    cropped_img = vision.load_conditioning_image_pixels(img_path, 24, 42, resize_mode="center_crop")
+    direct_img = vision.load_conditioning_image_pixels(img_path, 24, 42, resize_mode="direct_resize")
+    assert int(cropped_img[0, 0, :].max()) == 0
+    assert int(cropped_img[2, -1, :].max()) == 0
+    assert int(direct_img[0, 0, :].min()) > 200
+    assert int(direct_img[2, -1, :].min()) > 200
+
+    # Same check through load_conditioning_video using a fake TorchCodec decoder.
+    video_frames = torch.from_numpy(np.stack([rgb, rgb], axis=0))  # [2, 40, 50, 3]
+
+    class _FakeDecoder:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self.metadata = SimpleNamespace(height=40, width=50)
+
+        def __len__(self) -> int:
+            return 2
+
+        def get_frames_in_range(self, start: int, stop: int) -> SimpleNamespace:
+            return SimpleNamespace(data=video_frames[start:stop])
+
+    import sys
+
+    fake_mod = SimpleNamespace(VideoDecoder=_FakeDecoder)
+    monkeypatch.setitem(sys.modules, "torchcodec.decoders", fake_mod)
+    monkeypatch.setattr(
+        "cosmos_framework.utils.generator.torchcodec_dependencies.load_torchcodec",
+        lambda: None,
+    )
+    monkeypatch.setattr(vision, "host_threads_per_local_rank", lambda: 1)
+
+    cropped_vid = vision.load_conditioning_video(Path("rear.mp4"), 24, 42, 2, resize_mode="center_crop")
+    direct_vid = vision.load_conditioning_video(Path("rear.mp4"), 24, 42, 2, resize_mode="direct_resize")
+    assert cropped_vid.shape == (3, 2, 24, 42)
+    assert direct_vid.shape == (3, 2, 24, 42)
+    assert float(cropped_vid[0, :, 0, :].max()) < -0.9
+    assert float(cropped_vid[2, :, -1, :].max()) < -0.9
+    assert float(direct_vid[0, :, 0, :].min()) > 0.6
+    assert float(direct_vid[2, :, -1, :].min()) > 0.6
+
+
 @pytest.mark.parametrize("max_frames", [5, 0])
 def test_conditioning_video_stays_on_the_host_under_a_default_device_context(
     fake_torchcodec: SimpleNamespace, max_frames: int

@@ -629,6 +629,7 @@ def generate_joint_cam_lidar_sample(
     num_lidar_sweeps = joint_lidar_num_sweeps(num_camera_frames, camera_fps=camera_fps, lidar_fps=lidar_fps)
 
     camera_controls: list[torch.Tensor] = []
+    resize_mode = getattr(multiview, "resize_mode", "center_crop")
     for view_index, view in enumerate(views):
         if view.control_path is None:
             raise ValueError(
@@ -640,6 +641,7 @@ def generate_joint_cam_lidar_sample(
                 target_h=camera_height,
                 target_w=camera_width,
                 max_frames=num_camera_frames,
+                resize_mode=resize_mode,
                 video_loader=load_conditioning_video,
                 image_loader=load_conditioning_image_pixels,
                 video_extensions=VIDEO_EXTENSIONS,
@@ -665,6 +667,7 @@ def generate_joint_cam_lidar_sample(
                 target_w=camera_width,
                 max_frames=num_condition_pixel_frames,
                 keep=sample_args.condition_video_keep or "first",
+                resize_mode=resize_mode,
                 video_loader=load_conditioning_video,
                 image_loader=load_conditioning_image_pixels,
                 video_extensions=VIDEO_EXTENSIONS,
