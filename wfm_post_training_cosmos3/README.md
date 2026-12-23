@@ -74,18 +74,18 @@ framework version that has it.
    deletes older local ones, and writes `succeed.txt`. On failure it uploads
    `_debug/console.log` and writes `failed.txt`.
 
-| Config key | Training setting |
-|---|---|
-| `num_gpus` | `torchrun --nproc-per-node` (default 8) |
-| `context_parallel_size` | `model_parallel.context_parallel_size` and `model.config.parallelism.context_parallel_shard_degree` (default `num_gpus`) |
-| `fsdp_shard_size` | `model.config.parallelism.data_parallel_shard_degree` (default `num_gpus`) |
-| `max_iter`, `save_iter` | `trainer.max_iter`, `checkpoint.save_iter` |
+| Config key                                                      | Training setting                                                                                                                               |
+| --------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `num_gpus`                                                      | `torchrun --nproc-per-node` (default 8)                                                                                                        |
+| `context_parallel_size`                                         | `model_parallel.context_parallel_size` and `model.config.parallelism.context_parallel_shard_degree` (default `num_gpus`)                       |
+| `fsdp_shard_size`                                               | `model.config.parallelism.data_parallel_shard_degree` (default `num_gpus`)                                                                     |
+| `max_iter`, `save_iter`                                         | `trainer.max_iter`, `checkpoint.save_iter`                                                                                                     |
 | `grad_accum_iter`, `warmup_steps`, `learning_rate`, `clip_norm` | `trainer.grad_accum_iter`, `scheduler.warm_up_steps=[N]`, `optimizer.lr`, `trainer.callbacks.grad_clip.clip_norm`; the recipe value when unset |
-| `resume_from_oci` | download the newest `checkpoints/iter_*` of this `output_prefix`; the trainer resumes its full state |
-| `dcp_async_save` | `checkpoint.dcp_async_mode_enabled` (default false) |
-| `extra_overrides` | optional list of raw Hydra override strings appended to `train_experiment` |
-| `resize_mode` | spatial resize rule passed to `auto_bundle --resize-mode` (`center_crop` default, or `direct_resize` to keep full camera FOV without cropping) |
-| `sample_every_n` | not used; the recipe has no validation sampling |
+| `resume_from_oci`                                               | download the newest `checkpoints/iter_*` of this `output_prefix`; the trainer resumes its full state                                           |
+| `dcp_async_save`                                                | `checkpoint.dcp_async_mode_enabled` (default false)                                                                                            |
+| `extra_overrides`                                               | optional list of raw Hydra override strings appended to `train_experiment`                                                                     |
+| `resize_mode`                                                   | spatial resize rule passed to `auto_bundle --resize-mode` (`center_crop` default, or `direct_resize` to keep full camera FOV without cropping) |
+| `sample_every_n`                                                | not used; the recipe has no validation sampling                                                                                                |
 
 The bundle's resolution groups decide the data streams. Phase 4 mixes
 `joint_480` (0.6) and `joint_720` (0.4); a bundle with only one group keeps
@@ -100,13 +100,13 @@ Training loads a DCP checkpoint, not the Hugging Face snapshot inference uses.
 `checkpoints/cosmos3-transfer-auto-dcp/<revision>/` (the workload config's
 `checkpoint_key`):
 
-| Path | Used as | Source |
-|---|---|---|
-| `dcp/model/` | `checkpoint.load_path` | `convert_model_to_dcp` over the HF snapshot; regular weights only (`net.*`), no EMA |
-| `lidar_vae/diffusion_pytorch_model.safetensors` | `COSMOS_TRANSFER_AUTO_LIDAR_VAE` | the same HF snapshot |
-| `text_tokenizer/` | `auto_bundle --tokenizer` | the same HF snapshot |
-| `wan2.2_vae/Wan2.2_VAE.pth` | `COSMOS_TRANSFER_AUTO_VIDEO_VAE` | `Wan-AI/Wan2.2-TI2V-5B` |
-| `assets.json` | completion marker, uploaded last | where each part came from |
+| Path                                            | Used as                          | Source                                                                              |
+| ----------------------------------------------- | -------------------------------- | ----------------------------------------------------------------------------------- |
+| `dcp/model/`                                    | `checkpoint.load_path`           | `convert_model_to_dcp` over the HF snapshot; regular weights only (`net.*`), no EMA |
+| `lidar_vae/diffusion_pytorch_model.safetensors` | `COSMOS_TRANSFER_AUTO_LIDAR_VAE` | the same HF snapshot                                                                |
+| `text_tokenizer/`                               | `auto_bundle --tokenizer`        | the same HF snapshot                                                                |
+| `wan2.2_vae/Wan2.2_VAE.pth`                     | `COSMOS_TRANSFER_AUTO_VIDEO_VAE` | `Wan-AI/Wan2.2-TI2V-5B`                                                             |
+| `assets.json`                                   | completion marker, uploaded last | where each part came from                                                           |
 
 Run it once per revision on a machine with about 40 GB of free RAM (CPU only):
 
