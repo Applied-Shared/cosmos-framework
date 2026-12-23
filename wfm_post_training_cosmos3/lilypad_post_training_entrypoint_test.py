@@ -1,8 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+import importlib
 import json
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -134,6 +136,30 @@ def test_build_train_cmd_multinode_validates_master_and_rank(tmp_path):
         ep.build_train_cmd(config, assets, {"720"}, "online", nnodes=2, node_rank=0)
     with pytest.raises(ValueError, match="node_rank"):
         ep.build_train_cmd(config, assets, {"720"}, "online", nnodes=2, node_rank=2, master_addr="10.0.0.10")
+
+
+def test_multinode_reserves_cpu_and_gpus_for_each_worker(monkeypatch):
+    ray = pytest.importorskip("ray")
+    placement_groups = importlib.import_module("ray.util.placement_group")
+    reserve = Mock()
+    coordinator, workers = Mock(), Mock()
+    monkeypatch.setattr(placement_groups, "placement_group", reserve)
+    monkeypatch.setattr(placement_groups, "remove_placement_group", Mock())
+    monkeypatch.setattr(ray, "remote", Mock(side_effect=[coordinator, workers]))
+    monkeypatch.setattr(ray, "get", Mock(side_effect=[None, [None, None], "10.0.0.10", "disabled", None, None]))
+    monkeypatch.setattr(ray, "wait", Mock(return_value=([], [])))
+    monkeypatch.setattr(ep, "make_plain_client", Mock())
+
+    ep.run_multinode({**CONFIG, "num_gpus": 16, "gpus_per_node": 8}, nnodes=2, nproc_per_node=8)
+
+    reserve.assert_called_once_with([{"CPU": 1, "GPU": 8}, {"CPU": 1, "GPU": 8}], strategy="STRICT_SPREAD")
+    assert workers.options.call_count == 2
+    for rank, schedule in enumerate(workers.options.call_args_list):
+        assert schedule.kwargs["num_cpus"] == 1
+        assert schedule.kwargs["num_gpus"] == 8
+        strategy = schedule.kwargs["scheduling_strategy"]
+        assert strategy.placement_group is reserve.return_value
+        assert strategy.placement_group_bundle_index == rank
 
 
 def test_build_train_cmd_leaves_unset_hyperparameters_to_the_recipe(tmp_path):
