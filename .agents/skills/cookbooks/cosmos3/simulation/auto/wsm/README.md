@@ -127,6 +127,15 @@ output directories are supplied by the caller. Local rendering needs no cloud
 credentials. Optional upload requires an explicitly supplied destination and
 credentials via the S3 configuration; no preconfigured cloud accounts are bundled.
 
+For a single exact clip cut from a longer drive, set `WSM_PARENT_GROUND_CONTEXT`
+to a local JSON file to keep WMv4's below-ego map filtering consistent with the
+parent render. The file must contain `clip_id`, `parent_segment_id`, the
+zero-based `start_frame` in the input pose timeline, `parent_frame_count`, and
+`pose_archive` (a local parent pose TAR, relative to the JSON file or absolute).
+The clip poses must be an exact contiguous slice of the parent poses at the
+same pose rate and calibration. Without this option, the renderer uses only
+the clip's own poses.
+
 ## Use your own scenarios
 
 Use the offline [Camera Rig Explorer](docs/camera-rig/guide.md) to inspect

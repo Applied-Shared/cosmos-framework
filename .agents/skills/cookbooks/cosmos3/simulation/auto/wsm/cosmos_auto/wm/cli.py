@@ -610,6 +610,47 @@ def render_sample_hdmap_v4_1(clip_id: str, cfg: CosmosAVConfig):
     _render_sample_hdmap_v4_impl(clip_id, cfg, render_occupancy=True)
 
 
+def _load_parent_ground_context(clip_id):
+    """Load the optional pose archive and frame offset for an exact clip."""
+    context_file = os.environ.get("WSM_PARENT_GROUND_CONTEXT")
+    if not context_file:
+        return None
+    context_path = Path(context_file)
+    context = json.loads(context_path.read_text(encoding="utf-8"))
+    if context["clip_id"] != clip_id:
+        raise ValueError(f"Parent ground context clip ID does not match {clip_id}")
+    start = context["start_frame"]
+    frame_count = context["parent_frame_count"]
+    if type(start) is not int or type(frame_count) is not int or not 0 <= start < frame_count:
+        raise ValueError("Invalid start_frame or parent_frame_count in parent ground context")
+    archive = (context_path.parent / context["pose_archive"]).resolve(strict=True)
+    if not archive.is_file():
+        raise ValueError(f"Parent pose archive must be a local file: {archive}")
+    sample = get_sample(archive)
+    if sample["__key__"] != context["parent_segment_id"]:
+        raise ValueError(f"Parent pose archive belongs to another segment: {archive}")
+    return start, frame_count, sample
+
+
+def _compute_clip_ground_planes(pose_all_frames, camera_name, parent_ground):
+    """Smooth against the parent timeline before slicing out the clip's planes."""
+    if parent_ground is None:
+        return precompute_ground_planes(pose_all_frames, pose_all_frames[0], smooth_window=_BELOW_LEVEL_SMOOTH_WINDOW)
+
+    start, frame_count, sample = parent_ground
+    suffix = f".pose.{camera_name}.npy"
+    expected_keys = [f"{frame:06d}{suffix}" for frame in range(frame_count)]
+    if sorted(key for key in sample if key.endswith(suffix)) != expected_keys:
+        raise ValueError(f"Parent pose archive does not contain the full timeline for {camera_name}")
+    parent_poses = np.stack([sample[key] for key in expected_keys])
+    if parent_poses.shape != (frame_count, 4, 4) or not np.isfinite(parent_poses).all():
+        raise ValueError(f"Invalid parent pose matrices for {camera_name}")
+    end = start + len(pose_all_frames)
+    if end > frame_count or not np.array_equal(parent_poses[start:end], pose_all_frames):
+        raise ValueError(f"Clip poses do not match parent poses for {camera_name} at [{start}, {end})")
+    return precompute_ground_planes(parent_poses, parent_poses[0], smooth_window=_BELOW_LEVEL_SMOOTH_WINDOW)[start:end]
+
+
 def _render_sample_hdmap_v4_impl(
     clip_id: str,
     cfg: CosmosAVConfig,
@@ -663,6 +704,7 @@ def _render_sample_hdmap_v4_impl(
             os.path.join(cfg.input_root, "3d_road_boundaries", f"{clip_id}.tar")
         )
 
+    parent_ground = _load_parent_ground_context(clip_id) if cfg.filter_below_ego_level else None
     for camera_name, camera_model in camera_name_to_camera_model.items():
         pose_all_frames = camera_name_to_camera_poses[camera_name]
 
@@ -699,11 +741,7 @@ def _render_sample_hdmap_v4_impl(
         # Camera pose at the start of the clip is assumed to be the camera pose in ego space.
         camera_pose_init = pose_all_frames[0]
         level_planes = (
-            precompute_ground_planes(
-                pose_all_frames,
-                camera_pose_init,
-                smooth_window=_BELOW_LEVEL_SMOOTH_WINDOW,
-            )
+            _compute_clip_ground_planes(pose_all_frames, camera_name, parent_ground)
             if cfg.filter_below_ego_level
             else None
         )
