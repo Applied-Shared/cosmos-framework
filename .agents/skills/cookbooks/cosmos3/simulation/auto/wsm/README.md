@@ -133,8 +133,8 @@ filtering consistent with the parent render. The JSON must contain `clip_id`,
 `parent_segment_id` (the parent TAR's sample key), the zero-based `start_frame`
 in the input pose timeline, and `parent_frame_count`. The clip poses must be an
 exact contiguous slice of the parent poses at the same pose rate, world frame,
-and calibration. If neither file is present, the renderer uses only the clip's
-own poses.
+and calibration. If neither file is present, or the clip ID does not match
+`clip_id`, the renderer uses only that clip's own poses.
 
 ## Use your own scenarios
 

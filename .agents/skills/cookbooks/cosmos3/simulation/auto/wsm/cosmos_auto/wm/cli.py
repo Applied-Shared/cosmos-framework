@@ -620,8 +620,10 @@ def _load_parent_ground_context(input_root, clip_id):
     if not context_path.is_file() or not archive.is_file():
         raise ValueError("Parent ground filtering requires both parent_ground/context.json and parent_ground/pose.tar")
     context = json.loads(context_path.read_text(encoding="utf-8"))
+    # One root-level context names a single clip. Other clips in the same input
+    # root are not misconfigured and keep their own poses.
     if context["clip_id"] != clip_id:
-        raise ValueError(f"Parent ground context clip ID does not match {clip_id}")
+        return None
     start = context["start_frame"]
     frame_count = context["parent_frame_count"]
     if type(start) is not int or type(frame_count) is not int or not 0 <= start < frame_count:

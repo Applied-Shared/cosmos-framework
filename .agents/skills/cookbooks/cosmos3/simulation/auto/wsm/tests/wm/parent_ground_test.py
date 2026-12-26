@@ -61,9 +61,12 @@ class ParentGroundTest(unittest.TestCase):
             cli._compute_clip_ground_planes(self.clip, self.camera, context), self.reference_planes(self.clip)
         )
 
-    def test_rejects_context_for_another_clip(self):
-        with self.assertRaisesRegex(ValueError, "clip ID"):
-            self.load_context(clip_id="another-clip")
+    def test_other_clips_ignore_shared_parent_context(self):
+        context = self.load_context(clip_id="another-clip")
+        self.assertIsNone(context)
+        self.assert_planes_equal(
+            cli._compute_clip_ground_planes(self.clip, self.camera, context), self.reference_planes(self.clip)
+        )
 
     def test_rejects_missing_parent_archive(self):
         self.context_path.write_text(json.dumps(self.metadata), encoding="utf-8")
