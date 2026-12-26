@@ -639,10 +639,10 @@ def _compute_clip_ground_planes(pose_all_frames, camera_name, parent_ground):
 
     start, frame_count, sample = parent_ground
     suffix = f".pose.{camera_name}.npy"
-    expected_keys = [f"{frame:06d}{suffix}" for frame in range(frame_count)]
-    if sorted(key for key in sample if key.endswith(suffix)) != expected_keys:
+    pose_keys = sorted(key for key in sample if key.endswith(suffix))
+    if len(pose_keys) != frame_count or any(key != f"{frame:06d}{suffix}" for frame, key in enumerate(pose_keys)):
         raise ValueError(f"Parent pose archive does not contain the full timeline for {camera_name}")
-    parent_poses = np.stack([sample[key] for key in expected_keys])
+    parent_poses = np.stack([sample[key] for key in pose_keys])
     if parent_poses.shape != (frame_count, 4, 4) or not np.isfinite(parent_poses).all():
         raise ValueError(f"Invalid parent pose matrices for {camera_name}")
     end = start + len(pose_all_frames)

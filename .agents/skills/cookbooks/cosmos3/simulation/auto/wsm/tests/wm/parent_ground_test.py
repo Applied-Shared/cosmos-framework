@@ -91,3 +91,9 @@ class ParentGroundTest(unittest.TestCase):
         context = self.load_context()
         with self.assertRaisesRegex(ValueError, "full timeline"):
             cli._compute_clip_ground_planes(self.clip, self.camera, context)
+
+    def test_rejects_excessive_declared_frame_count(self):
+        self.metadata["parent_frame_count"] = 10**12
+        context = self.load_context()
+        with self.assertRaisesRegex(ValueError, "full timeline"):
+            cli._compute_clip_ground_planes(self.clip, self.camera, context)
