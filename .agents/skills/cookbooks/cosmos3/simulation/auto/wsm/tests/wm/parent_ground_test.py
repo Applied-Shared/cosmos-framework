@@ -1,9 +1,7 @@
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 import numpy as np
 
@@ -13,9 +11,10 @@ from cosmos_auto.wm.wds_utils import write_to_tar
 
 class ParentGroundTest(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.context_path = root / "ground.json"
-        self.archive = root / "parent.tar"
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.context_path = self.root / "parent_ground" / "context.json"
+        self.context_path.parent.mkdir()
+        self.archive = self.context_path.parent / "pose.tar"
         self.camera = "camera_front_tele_30fov"
         self.start = 15
         self.end = 35
@@ -29,7 +28,6 @@ class ParentGroundTest(unittest.TestCase):
             "parent_segment_id": "parent",
             "start_frame": self.start,
             "parent_frame_count": frame_count,
-            "pose_archive": self.archive.name,
         }
         self.sample = {
             "__key__": "parent",
@@ -39,8 +37,7 @@ class ParentGroundTest(unittest.TestCase):
     def load_context(self, clip_id="clip"):
         self.context_path.write_text(json.dumps(self.metadata), encoding="utf-8")
         write_to_tar(self.sample, self.archive)
-        with patch.dict(os.environ, {"WSM_PARENT_GROUND_CONTEXT": str(self.context_path)}):
-            return cli._load_parent_ground_context(clip_id)
+        return cli._load_parent_ground_context(self.root, clip_id)
 
     def reference_planes(self, poses):
         return cli.precompute_ground_planes(poses, poses[0], smooth_window=cli._BELOW_LEVEL_SMOOTH_WINDOW)
@@ -58,9 +55,7 @@ class ParentGroundTest(unittest.TestCase):
         self.assert_planes_equal(cli._compute_clip_ground_planes(self.clip, self.camera, context), expected)
 
     def test_no_context_preserves_clip_only_planes(self):
-        with patch.dict(os.environ):
-            os.environ.pop("WSM_PARENT_GROUND_CONTEXT", None)
-            context = cli._load_parent_ground_context("clip")
+        context = cli._load_parent_ground_context(self.root, "clip")
         self.assertIsNone(context)
         self.assert_planes_equal(
             cli._compute_clip_ground_planes(self.clip, self.camera, context), self.reference_planes(self.clip)
@@ -69,6 +64,16 @@ class ParentGroundTest(unittest.TestCase):
     def test_rejects_context_for_another_clip(self):
         with self.assertRaisesRegex(ValueError, "clip ID"):
             self.load_context(clip_id="another-clip")
+
+    def test_rejects_missing_parent_archive(self):
+        self.context_path.write_text(json.dumps(self.metadata), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "requires both"):
+            cli._load_parent_ground_context(self.root, "clip")
+
+    def test_rejects_missing_context(self):
+        write_to_tar(self.sample, self.archive)
+        with self.assertRaisesRegex(ValueError, "requires both"):
+            cli._load_parent_ground_context(self.root, "clip")
 
     def test_rejects_archive_for_another_parent(self):
         self.metadata["parent_segment_id"] = "another-parent"

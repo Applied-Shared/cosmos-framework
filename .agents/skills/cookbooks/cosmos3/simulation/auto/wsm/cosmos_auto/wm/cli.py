@@ -610,12 +610,15 @@ def render_sample_hdmap_v4_1(clip_id: str, cfg: CosmosAVConfig):
     _render_sample_hdmap_v4_impl(clip_id, cfg, render_occupancy=True)
 
 
-def _load_parent_ground_context(clip_id):
+def _load_parent_ground_context(input_root, clip_id):
     """Load the optional pose archive and frame offset for an exact clip."""
-    context_file = os.environ.get("WSM_PARENT_GROUND_CONTEXT")
-    if not context_file:
+    parent_dir = Path(input_root) / "parent_ground"
+    context_path = parent_dir / "context.json"
+    archive = parent_dir / "pose.tar"
+    if not context_path.exists() and not archive.exists():
         return None
-    context_path = Path(context_file)
+    if not context_path.is_file() or not archive.is_file():
+        raise ValueError("Parent ground filtering requires both parent_ground/context.json and parent_ground/pose.tar")
     context = json.loads(context_path.read_text(encoding="utf-8"))
     if context["clip_id"] != clip_id:
         raise ValueError(f"Parent ground context clip ID does not match {clip_id}")
@@ -623,9 +626,6 @@ def _load_parent_ground_context(clip_id):
     frame_count = context["parent_frame_count"]
     if type(start) is not int or type(frame_count) is not int or not 0 <= start < frame_count:
         raise ValueError("Invalid start_frame or parent_frame_count in parent ground context")
-    archive = (context_path.parent / context["pose_archive"]).resolve(strict=True)
-    if not archive.is_file():
-        raise ValueError(f"Parent pose archive must be a local file: {archive}")
     sample = get_sample(archive)
     if sample["__key__"] != context["parent_segment_id"]:
         raise ValueError(f"Parent pose archive belongs to another segment: {archive}")
@@ -704,7 +704,7 @@ def _render_sample_hdmap_v4_impl(
             os.path.join(cfg.input_root, "3d_road_boundaries", f"{clip_id}.tar")
         )
 
-    parent_ground = _load_parent_ground_context(clip_id) if cfg.filter_below_ego_level else None
+    parent_ground = _load_parent_ground_context(cfg.input_root, clip_id) if cfg.filter_below_ego_level else None
     for camera_name, camera_model in camera_name_to_camera_model.items():
         pose_all_frames = camera_name_to_camera_poses[camera_name]
 
