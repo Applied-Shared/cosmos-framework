@@ -21,6 +21,8 @@ import os
 import re
 import subprocess
 import tempfile
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from itertools import pairwise
 from pathlib import Path
 
 import boto3
@@ -401,14 +403,24 @@ def _setup_hf_cache(
         )
 
 
+def _gpu_split_size(config: dict) -> int | None:
+    if "gpus_per_job" not in config:
+        return None
+    num_gpus = config.get("num_gpus", 1)
+    if type(num_gpus) is not int or num_gpus < 1:
+        raise ValueError("gpus_per_job requires num_gpus to be a positive integer")
+    group_size = config["gpus_per_job"]
+    if type(group_size) is not int or group_size < 1 or num_gpus % group_size:
+        raise ValueError(f"gpus_per_job must be a positive integer that divides num_gpus ({num_gpus})")
+    return group_size
+
+
 @ray.remote
 def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
     """Runs on the GPU worker. Downloads shared resources once, then runs all jobs."""
     import json
     import logging
     import os
-    import subprocess
-    import tempfile
     from pathlib import Path
 
     import boto3
@@ -424,6 +436,16 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logger = logging.getLogger(__name__)
 
+    num_gpus = base_config.get("num_gpus", 1)
+    group_size = _gpu_split_size(base_config)
+    gpus_per_job = num_gpus if group_size is None else group_size
+    gpu_groups: list[str] = []
+    if group_size is not None and group_size < num_gpus:
+        devices = [device.strip() for device in os.environ.get("CUDA_VISIBLE_DEVICES", "").split(",")]
+        if len(devices) != num_gpus or len(set(devices)) != num_gpus or any(not device for device in devices):
+            raise RuntimeError(f"Expected {num_gpus} distinct GPU IDs in Ray's CUDA_VISIBLE_DEVICES")
+        gpu_groups = [",".join(devices[start : start + group_size]) for start in range(0, num_gpus, group_size)]
+
     _oci_config = botocore.config.Config(
         s3={"payload_signing_enabled": True},
         request_checksum_calculation="when_required",
@@ -431,6 +453,16 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
     )
     _base_endpoint = os.environ["AWS_ENDPOINT_URL_S3"]
     _default_region = os.environ["AWS_DEFAULT_REGION"]
+
+    if gpu_groups:
+        destinations = []
+        for job in jobs:
+            prefix = job["output_prefix"].strip("/")
+            region = job.get("output_region") or _default_region
+            destinations.append((region, job["output_bucket"], f"{prefix}/" if prefix else ""))
+        for previous, current in pairwise(sorted(destinations)):
+            if previous[:2] == current[:2] and current[2].startswith(previous[2]):
+                raise ValueError(f"Parallel jobs have overlapping output prefixes in bucket {current[1]!r}")
 
     _plain_clients: dict[str | None, "boto3.client"] = {}
 
@@ -481,7 +513,6 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
         )
     os.environ["HF_HUB_OFFLINE"] = "1"
 
-    num_gpus = base_config.get("num_gpus", 1)
     if base_config.get("checkpoint_key"):
         checkpoint_bucket = base_config.get("checkpoint_bucket")
         if not checkpoint_bucket:
@@ -503,10 +534,15 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
     parallelism_preset = base_config.get("parallelism_preset", "latency")
     parallelism_axes = _parallelism_axis_flags(base_config)
     seed = base_config.get("seed", 2026)
-    logger.info("Shared resources ready; running %d job(s) with %s on %d GPU(s)",
-                len(jobs), checkpoint_path, num_gpus)
+    logger.info(
+        "Shared resources ready; running %d job(s) with %s on %d GPU(s), %d GPU(s) per job",
+        len(jobs),
+        checkpoint_path,
+        num_gpus,
+        gpus_per_job,
+    )
 
-    for i, job in enumerate(jobs):
+    def run_job(index: int, job: dict, visible_devices: str | None = None) -> None:
         control_bucket = job["control_bucket"]
         control_prefix = job["control_prefix"]
         output_bucket = job["output_bucket"]
@@ -516,8 +552,15 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
         control_client = plain_client_for(job.get("control_region"))
         output_client = plain_client_for(job.get("output_region"))
 
-        logger.info("Job %d/%d: s3://%s/%s -> s3://%s/%s",
-                    i + 1, len(jobs), control_bucket, control_prefix, output_bucket, output_prefix)
+        logger.info(
+            "Job %d/%d: s3://%s/%s -> s3://%s/%s",
+            index + 1,
+            len(jobs),
+            control_bucket,
+            control_prefix,
+            output_bucket,
+            output_prefix,
+        )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             work = Path(tmpdir)
@@ -529,7 +572,7 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
             for page in paginator.paginate(Bucket=control_bucket, Prefix=control_prefix):
                 for obj in page.get("Contents", []):
                     key = obj["Key"]
-                    relative = key[len(control_prefix):].lstrip("/")
+                    relative = key[len(control_prefix) :].lstrip("/")
                     dest = assets_dir / relative
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     control_client.download_file(control_bucket, key, str(dest))
@@ -543,31 +586,34 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
                     json.dump(spec_data, f, indent=2)
                 logger.info("Applied recipe overrides to %s", spec_json)
 
-            # Nano (single-GPU) uses plain python; Super needs torchrun.
-            if num_gpus > 1:
-                cmd = [
-                    "torchrun",
-                    f"--nproc-per-node={num_gpus}",
-                    "--master-addr=127.0.0.1",
-                    "--master-port=29500",
-                    "-m", "cosmos_framework.scripts.inference",
-                ]
-            else:
-                cmd = ["python", "-m", "cosmos_framework.scripts.inference"]
+            cmd = ["python"]
+            if gpus_per_job > 1:
+                cmd = ["torchrun", f"--nproc-per-node={gpus_per_job}"]
+                if visible_devices is None:
+                    cmd += ["--master-addr=127.0.0.1", "--master-port=29500"]
+                else:
+                    cmd += ["--standalone", "--local-addr=127.0.0.1"]
 
             cmd += [
+                "-m",
+                "cosmos_framework.scripts.inference",
                 f"--parallelism-preset={parallelism_preset}",
                 *parallelism_axes,
-                "-i", str(assets_dir / spec_json),
-                "-o", str(output_dir),
-                "--checkpoint-path", checkpoint_path,
-                "--seed", str(seed),
+                "-i",
+                str(assets_dir / spec_json),
+                "-o",
+                str(output_dir),
+                "--checkpoint-path",
+                checkpoint_path,
+                "--seed",
+                str(seed),
                 # Guardrail (nvidia/Cosmos-1.0-Guardrail) is not staged in OCI;
                 # not needed for internal inference on controlled robotics data.
                 "--no-guardrails",
             ]
-            logger.info("Running: %s", " ".join(cmd))
-            result = subprocess.run(cmd, capture_output=False)
+            logger.info("Job %d/%d on GPUs %s: %s", index + 1, len(jobs), visible_devices or "all", " ".join(cmd))
+            env = None if visible_devices is None else dict(os.environ, CUDA_VISIBLE_DEVICES=visible_devices)
+            result = subprocess.run(cmd, capture_output=False, env=env)
 
             if result.returncode != 0:
                 console_log = output_dir / "console.log"
@@ -578,9 +624,9 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
                         logger.info("Uploaded console.log to s3://%s/%s", output_bucket, debug_key)
                     except Exception as upload_err:
                         logger.warning("Could not upload console.log: %s", upload_err)
-                raise RuntimeError(f"Job {i + 1}/{len(jobs)} inference exited with code {result.returncode}")
+                raise RuntimeError(f"Job {index + 1}/{len(jobs)} inference exited with code {result.returncode}")
 
-            logger.info("Job %d/%d inference finished successfully", i + 1, len(jobs))
+            logger.info("Job %d/%d inference finished successfully", index + 1, len(jobs))
 
             output_files = [p for p in sorted(output_dir.rglob("*")) if p.is_file()]
             logger.info("Uploading %d file(s) to s3://%s/%s", len(output_files), output_bucket, output_prefix)
@@ -593,7 +639,36 @@ def _run_batch_on_gpu(base_config: dict, jobs: list[dict]) -> None:
                 Bucket=output_bucket,
                 Key=f"{output_prefix}/succeed.txt",
             )
-            logger.info("Job %d/%d upload complete", i + 1, len(jobs))
+            logger.info("Job %d/%d upload complete", index + 1, len(jobs))
+
+    if not gpu_groups:
+        for index, job in enumerate(jobs):
+            run_job(index, job)
+        return
+
+    groups = gpu_groups[: len(jobs)]
+    if not groups:
+        return
+    for job in jobs:
+        plain_client_for(job.get("control_region"))
+        plain_client_for(job.get("output_region"))
+
+    queued_jobs = enumerate(jobs)
+    with ThreadPoolExecutor(max_workers=len(groups)) as executor:
+        active = {}
+        for group in groups:
+            index, job = next(queued_jobs)
+            active[executor.submit(run_job, index, job, group)] = group
+        while active:
+            completed, _ = wait(active, return_when=FIRST_COMPLETED)
+            for future in completed:
+                future.result()
+            for future in completed:
+                group = active.pop(future)
+                next_job = next(queued_jobs, None)
+                if next_job is not None:
+                    index, job = next_job
+                    active[executor.submit(run_job, index, job, group)] = group
 
 
 def run(config: dict) -> None:
@@ -622,7 +697,9 @@ def run(config: dict) -> None:
         cp_size:            optional --cp-size, context-parallel degree
         cfgp_size:          optional --cfgp-size, CFG-parallel degree
         seed:               --seed value (default: 2026)
-        num_gpus:           GPUs to use; 1 -> python, >1 -> torchrun (default: 1)
+        num_gpus:           GPUs to reserve on one Ray worker (default: 1)
+        gpus_per_job:       GPUs per clip; must divide num_gpus (default: num_gpus).
+                            Smaller groups process independent clips concurrently.
 
     Per-job keys (under the jobs list, or at top level for a single job):
         control_bucket:    OCI bucket containing the control-video bundle
@@ -640,6 +717,7 @@ def run(config: dict) -> None:
     """
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
+    _gpu_split_size(config)
     num_gpus = config.get("num_gpus", 1)
 
     if "jobs" in config:
