@@ -1196,18 +1196,6 @@ def render_geometries(
 
     if cached_item:
         ctx = cached_item["ctx"]
-        polyline_program = cached_item["polyline_program"]
-        polygon_program = cached_item["polygon_program"]
-        ftheta_program = cached_item["ftheta_program"]
-        if multi_sample > 1:
-            msaa_fbo = cached_item["msaa_fbo"]
-            resolve_fbo = cached_item["resolve_fbo"]
-            msaa_fbo.use()
-            msaa_fbo.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
-        else:
-            fbo = cached_item["fbo"]
-            fbo.use()
-            fbo.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
     else:
         ctx = moderngl.create_context(
             standalone=True,
@@ -1224,8 +1212,6 @@ def render_geometries(
             color_rb = ctx.renderbuffer((image_width, image_height), samples=multi_sample)
             depth_rb = ctx.depth_renderbuffer((image_width, image_height), samples=multi_sample)
             msaa_fbo = ctx.framebuffer(color_attachments=[color_rb], depth_attachment=depth_rb)
-            msaa_fbo.use()
-            msaa_fbo.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
 
             resolve_color_rb = ctx.renderbuffer((image_width, image_height))
             resolve_fbo = ctx.framebuffer(color_attachments=[resolve_color_rb])
@@ -1242,8 +1228,6 @@ def render_geometries(
             color_rb = ctx.renderbuffer((image_width, image_height))
             depth_rb = ctx.depth_renderbuffer((image_width, image_height))
             fbo = ctx.framebuffer(color_attachments=[color_rb], depth_attachment=depth_rb)
-            fbo.use()
-            fbo.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
             cached_item.update({"fbo": fbo, "color_rb": color_rb, "depth_rb": depth_rb})
 
         polyline_program = create_polyline_program(ctx, depth_gradient)
@@ -1258,6 +1242,21 @@ def render_geometries(
         )
         if use_cache:
             _rendering_cache[cache_key] = cached_item
+
+    with ctx:
+        return _draw_geometries(
+            ctx, cached_item, geometries, image_height, image_width, depth_max, depth_gradient, multi_sample
+        )
+
+
+def _draw_geometries(ctx, cached_item, geometries, image_height, image_width, depth_max, depth_gradient, multi_sample):
+    """Draw and read the framebuffer with its owning EGL context current."""
+    framebuffer = cached_item["msaa_fbo"] if multi_sample > 1 else cached_item["fbo"]
+    framebuffer.use()
+    framebuffer.clear(0.0, 0.0, 0.0, 1.0, depth=1.0)
+    polyline_program = cached_item["polyline_program"]
+    polygon_program = cached_item["polygon_program"]
+    ftheta_program = cached_item["ftheta_program"]
 
     polyline_program["image_height"].value = image_height
     polyline_program["image_width"].value = image_width
@@ -1317,12 +1316,9 @@ def render_geometries(
     # Read the color buffer data and convert it to a NumPy array
     if multi_sample > 1:
         resolve_fbo = cached_item["resolve_fbo"]
-        msaa_fbo = cached_item["msaa_fbo"]
-        ctx.copy_framebuffer(resolve_fbo, msaa_fbo)
-        data = resolve_fbo.read(components=3, alignment=1)
-    else:
-        fbo = cached_item["fbo"]
-        data = fbo.read(components=3, alignment=1)
+        ctx.copy_framebuffer(resolve_fbo, framebuffer)
+        framebuffer = resolve_fbo
+    data = framebuffer.read(components=3, alignment=1)
 
     image = np.frombuffer(data, dtype=np.uint8).reshape((image_height, image_width, 3))
     image = np.flipud(image)  # Convert OpenGL coordinates to NumPy image coordinates

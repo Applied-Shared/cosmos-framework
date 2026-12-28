@@ -127,6 +127,21 @@ output directories are supplied by the caller. Local rendering needs no cloud
 credentials. Optional upload requires an explicitly supplied destination and
 credentials via the S3 configuration; no preconfigured cloud accounts are bundled.
 
+For a single exact clip cut from a longer drive, put `parent_ground/context.json`
+and `parent_ground/pose.tar` under `input_root` to keep WMv4's below-ego map
+filtering consistent with the parent render. Pass `clip_id_json=<clip_id>` to
+select the one clip named in `context.json`. Without an explicit selection, the
+renderer discovers all clips under `pose/`, but the parent-ground metadata
+applies to only one clip. Rendering a clip with a different ID fails rather than
+using the wrong parent poses. To use parent-ground filtering for multiple clips,
+run the renderer once per clip with a separate input directory for each.
+
+The JSON must contain `clip_id`, `parent_segment_id` (the parent TAR's sample
+key), the zero-based `start_frame` in the input pose timeline, and
+`parent_frame_count`. The clip poses must be an exact contiguous slice of the
+parent poses at the same pose rate, world frame, and calibration. If neither
+file is present, the renderer uses only the clip's own poses.
+
 ## Use your own scenarios
 
 Use the offline [Camera Rig Explorer](docs/camera-rig/guide.md) to inspect
