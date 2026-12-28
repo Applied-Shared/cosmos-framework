@@ -43,7 +43,8 @@ Shared fields (top-level, same for every job in the batch):
 | `checkpoint_path`                     | HF alias passed to `--checkpoint-path` (default: `Cosmos3-Nano`). Resolved by the framework registry at `cosmos_framework/inference/args.py:1144`. |
 | `parallelism_preset`                  | `--parallelism-preset` value (default: `latency`)                                                                                                  |
 | `seed`                                | `--seed` value (default: `2026`)                                                                                                                   |
-| `num_gpus`                            | GPUs to claim on the worker. `1` → plain `python`; `>1` → `torchrun --nproc-per-node=N`                                                            |
+| `num_gpus`                            | Total GPUs to reserve on one worker. Default: `1`.                                               |
+| `gpus_per_job`                        | GPUs per clip. Must be a positive divisor of `num_gpus`. Default: `num_gpus`, which keeps jobs serial. |
 
 Per-job fields (under `jobs` list, or at top level for a single job):
 
@@ -83,8 +84,29 @@ entrypoint_fn_config:
     control_guidance: 1.5
 ```
 
-The HF cache is downloaded once per batch; each job then downloads its own
-assets, runs inference, and uploads outputs before the next job starts.
+### Parallel clip batches
+
+To allow two independent clips to run at once on an eight-GPU worker, add these
+settings to the workload's `entrypoint_fn_config`:
+
+```yaml
+num_gpus: 8
+gpus_per_job: 4
+parallelism_preset: latency
+dp_shard_size: 1
+dp_replicate_size: 1
+```
+
+Keep `cluster_resources.num_gpus` at `8`. Each four-GPU group runs one clip at
+a time, taking another as soon as it finishes. Groups share the staged model
+cache but load separate model instances. Use non-overlapping output prefixes.
+If any job fails, the batch fails; jobs already running can finish
+and upload their own results.
+
+The parallelism settings must fit within `gpus_per_job`, not the total
+reservation. If the checkpoint or a representative clip does not fit on the
+smaller group, increase `gpus_per_job` or omit it to keep the full-node
+serial behavior.
 
 ### Spec.json shape
 

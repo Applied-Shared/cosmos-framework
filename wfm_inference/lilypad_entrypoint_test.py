@@ -1,7 +1,181 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
+from pathlib import Path
+from threading import Barrier
+from unittest.mock import MagicMock
+
+import pytest
+
+from wfm_inference import lilypad_entrypoint
 from wfm_inference.lilypad_entrypoint import _apply_recipe_overrides, _parallelism_axis_flags
+
+
+@pytest.fixture
+def batch(monkeypatch):
+    monkeypatch.setenv("AWS_ENDPOINT_URL_S3", "https://example.invalid")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "test")
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "7,3,5,1")
+    client = MagicMock()
+    client.get_paginator.return_value.paginate.return_value = []
+    monkeypatch.setattr(lilypad_entrypoint.boto3, "client", lambda *args, **kwargs: client)
+    jobs = [
+        {
+            "control_bucket": "input",
+            "control_prefix": f"clip-{index}",
+            "output_bucket": "output",
+            "output_prefix": f"clip-{index}",
+            "spec_json": f"clip-{index}.json",
+        }
+        for index in range(3)
+    ]
+    return jobs, client
+
+
+def test_gpu_groups_run_jobs_concurrently_with_isolated_outputs(batch, monkeypatch) -> None:
+    jobs, client = batch
+    first_two = Barrier(2, timeout=3)
+    calls = {}
+
+    def infer(command, *, capture_output, env=None):
+        spec = Path(command[command.index("-i") + 1]).stem
+        output = Path(command[command.index("-o") + 1])
+        calls[spec] = (command, env, output)
+        if spec in ("clip-0", "clip-1"):
+            first_two.wait()
+        (output / "video.mp4").write_text(spec)
+        return MagicMock(returncode=0)
+
+    monkeypatch.setattr(lilypad_entrypoint.subprocess, "run", infer)
+    lilypad_entrypoint._run_batch_on_gpu._function({"num_gpus": 4, "gpus_per_job": 2}, jobs)
+
+    assert set(calls) == {"clip-0", "clip-1", "clip-2"}
+    assert {calls[spec][1]["CUDA_VISIBLE_DEVICES"] for spec in ("clip-0", "clip-1")} == {"7,3", "5,1"}
+    assert len({output for _, _, output in calls.values()}) == 3
+    for command, env, _ in calls.values():
+        assert command[:4] == ["torchrun", "--nproc-per-node=2", "--standalone", "--local-addr=127.0.0.1"]
+        assert env["CUDA_VISIBLE_DEVICES"] in {"7,3", "5,1"}
+        assert env["HF_HUB_OFFLINE"] == "1"
+    assert {call.args[2] for call in client.upload_file.call_args_list} == {
+        f"clip-{index}/video.mp4" for index in range(3)
+    }
+    assert {call.kwargs["Key"] for call in client.put_object.call_args_list} == {
+        f"clip-{index}/succeed.txt" for index in range(3)
+    }
+
+
+def test_no_gpu_split_keeps_serial_full_node_launch(batch, monkeypatch) -> None:
+    jobs, _ = batch
+    infer = MagicMock(return_value=MagicMock(returncode=0))
+    monkeypatch.setattr(lilypad_entrypoint.subprocess, "run", infer)
+    lilypad_entrypoint._run_batch_on_gpu._function({"num_gpus": 4}, jobs)
+
+    assert [Path(call.args[0][call.args[0].index("-i") + 1]).stem for call in infer.call_args_list] == [
+        "clip-0",
+        "clip-1",
+        "clip-2",
+    ]
+    for call in infer.call_args_list:
+        assert call.args[0][:4] == ["torchrun", "--nproc-per-node=4", "--master-addr=127.0.0.1", "--master-port=29500"]
+        assert call.kwargs.get("env") is None
+
+
+def test_single_gpu_group_uses_python_and_preserves_ray_device_ids(batch, monkeypatch) -> None:
+    jobs, _ = batch
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-uuid,5")
+    infer = MagicMock(return_value=MagicMock(returncode=0))
+    monkeypatch.setattr(lilypad_entrypoint.subprocess, "run", infer)
+    lilypad_entrypoint._run_batch_on_gpu._function({"num_gpus": 2, "gpus_per_job": 1}, jobs[:1])
+
+    assert infer.call_args.args[0][:2] == ["python", "-m"]
+    assert infer.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "GPU-uuid"
+
+
+def test_single_gpu_float_reservation_keeps_legacy_launch(batch, monkeypatch) -> None:
+    jobs, _ = batch
+    infer = MagicMock(return_value=MagicMock(returncode=0))
+    monkeypatch.setattr(lilypad_entrypoint.subprocess, "run", infer)
+    lilypad_entrypoint._run_batch_on_gpu._function({"num_gpus": 1.0}, jobs[:1])
+    assert infer.call_args.args[0][:2] == ["python", "-m"]
+    assert infer.call_args.kwargs.get("env") is None
+
+
+@pytest.mark.parametrize("gpus_per_job", [0, 3, 8, True, "2"])
+def test_invalid_gpu_group_size_does_not_submit_to_ray(batch, monkeypatch, gpus_per_job) -> None:
+    jobs, _ = batch
+    init = MagicMock()
+    monkeypatch.setattr(lilypad_entrypoint.ray, "init", init)
+    with pytest.raises(ValueError, match="gpus_per_job"):
+        lilypad_entrypoint.run({"num_gpus": 4, "gpus_per_job": gpus_per_job, "jobs": jobs})
+    init.assert_not_called()
+
+
+@pytest.mark.parametrize("visible_devices", ["7,3", "7,3,7,1", ""])
+def test_gpu_split_rejects_an_incorrect_ray_gpu_allocation(batch, monkeypatch, visible_devices) -> None:
+    jobs, _ = batch
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible_devices)
+    infer = MagicMock()
+    monkeypatch.setattr(lilypad_entrypoint.subprocess, "run", infer)
+    with pytest.raises(RuntimeError, match="CUDA_VISIBLE_DEVICES"):
+        lilypad_entrypoint._run_batch_on_gpu._function({"num_gpus": 4, "gpus_per_job": 2}, jobs)
+    infer.assert_not_called()
+
+
+def test_gpu_split_rejects_overlapping_output_prefixes(batch, monkeypatch) -> None:
+    jobs, _ = batch
+    jobs[1]["output_prefix"] = "/clip-0/samples"
+    infer = MagicMock()
+    monkeypatch.setattr(lilypad_entrypoint.subprocess, "run", infer)
+    with pytest.raises(ValueError, match="overlapping output prefixes"):
+        lilypad_entrypoint._run_batch_on_gpu._function({"num_gpus": 4, "gpus_per_job": 2}, jobs)
+    infer.assert_not_called()
+
+
+def test_gpu_split_preserves_failure_logging_and_does_not_mark_failed_job_successful(batch, monkeypatch) -> None:
+    jobs, client = batch
+    first_two = Barrier(2, timeout=3)
+
+    def infer(command, *, capture_output, env=None):
+        spec = Path(command[command.index("-i") + 1]).stem
+        output = Path(command[command.index("-o") + 1])
+        first_two.wait()
+        (output / "console.log").write_text("test failure log")
+        return MagicMock(returncode=7 if spec == "clip-0" else 0)
+
+    monkeypatch.setattr(lilypad_entrypoint.subprocess, "run", infer)
+    with pytest.raises(RuntimeError, match=r"Job 1/2 inference exited with code 7"):
+        lilypad_entrypoint._run_batch_on_gpu._function({"num_gpus": 4, "gpus_per_job": 2}, jobs[:2])
+
+    assert {call.args[2] for call in client.upload_file.call_args_list} == {
+        "clip-0/_debug/console.log",
+        "clip-1/console.log",
+    }
+    assert [call.kwargs["Key"] for call in client.put_object.call_args_list] == ["clip-1/succeed.txt"]
+
+
+def test_gpu_split_cancellation_does_not_start_queued_jobs(batch, monkeypatch) -> None:
+    jobs, client = batch
+    running = Barrier(3, timeout=3)
+
+    def infer(command, *, capture_output, env=None):
+        running.wait()
+        return MagicMock(returncode=0)
+
+    def cancel_when_jobs_start(*args, **kwargs):
+        running.wait()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(lilypad_entrypoint.subprocess, "run", infer)
+    monkeypatch.setattr(lilypad_entrypoint, "wait", cancel_when_jobs_start)
+    with pytest.raises(KeyboardInterrupt):
+        lilypad_entrypoint._run_batch_on_gpu._function({"num_gpus": 4, "gpus_per_job": 2}, jobs)
+
+    assert {call.kwargs["Key"] for call in client.put_object.call_args_list} == {
+        "clip-0/succeed.txt",
+        "clip-1/succeed.txt",
+    }
 
 
 def test_parallelism_axis_flags_omitted_when_unconfigured() -> None:
